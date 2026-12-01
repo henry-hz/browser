@@ -7,7 +7,7 @@
   ],
   "blocked_domains": [],
   "youtube": {
-    "allowed_channels": ["@khanacademy", "@crashcourse", "UC4a-Gbdw7vOaccHmFo40b9g"],
+    "allowed_channels": ["@khanacademy", "@crashcourse", "UC4a-Gbdw7vOaccHmFo40b9g", "@yossimtbbike"],
     "allow_search": false,
     "allow_shorts": false,
     "allow_comments": false,

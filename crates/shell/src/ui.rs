@@ -132,7 +132,13 @@ wrap_window_delegate! {
 }
 
 fn build(window: Window) {
-    let vbox = BoxLayoutSettings { horizontal: 0, ..Default::default() };
+    // CEF's default cross-axis alignment is START, which would size every row to
+    // its preferred width (0 for the content panel). STRETCH makes rows full-width.
+    let vbox = BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..Default::default()
+    };
     let root = window.set_to_box_layout(Some(&vbox));
     let (Some(strip), Some((toolbar, address)), Some(content)) =
         (panel_create(None), toolbar::build(), panel_create(None))
