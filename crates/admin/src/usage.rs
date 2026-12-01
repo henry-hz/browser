@@ -1,0 +1,91 @@
+//! `status`: today's screen time and what is allowed.
+
+use crate::{Res, today};
+use policy::{DefaultPolicy, Policy, Usage};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// The child's usage file: the most recently written one under /home, or the
+/// current user's (useful when testing without sudo).
+fn find_usage() -> Option<PathBuf> {
+    let rel = ".local/share/safe-browser/usage.json";
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir("/home")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join(rel))
+        .collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(rel));
+    }
+    candidates
+        .into_iter()
+        .filter_map(|p| {
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((modified, p))
+        })
+        .max_by_key(|(m, _): &(SystemTime, PathBuf)| *m)
+        .map(|(_, p)| p)
+}
+
+fn minutes(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    if m >= 60 { format!("{}h {:02}m", m / 60, m % 60) } else { format!("{m} min") }
+}
+
+pub fn status(policy_path: &Path, usage_path: Option<&Path>) -> Res<()> {
+    let policy = Policy::load(policy_path).map_err(|e| e.to_string())?;
+    let today = today();
+    println!("Settings   {}", policy_path.display());
+
+    let usage_path = usage_path.map(Path::to_path_buf).or_else(find_usage);
+    let usage: Usage = match &usage_path {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", p.display()))?
+        }
+        None => Usage::default(),
+    };
+    let used = if usage.date == today { usage.seconds } else { 0 };
+    match &usage_path {
+        Some(p) => println!("Usage      {}", p.display()),
+        None => println!("Usage      (no usage file found; the browser has not been used yet)"),
+    }
+
+    let extra = policy.extra_minutes.get(&today).copied().unwrap_or(0);
+    match policy.limit_on(&today) {
+        Some(limit) => {
+            let left = (u64::from(limit) * 60).saturating_sub(used);
+            let extra = match extra {
+                0 => String::new(),
+                e if e > 0 => format!(" (+{e} extra today)"),
+                e => format!(" ({e} today)"),
+            };
+            println!("Today      {today}: {} used of {limit} min{extra}, {} left", minutes(used), minutes(left));
+        }
+        None => println!("Today      {today}: {} used, no daily limit", minutes(used)),
+    }
+
+    if usage.date == today && !usage.per_host.is_empty() {
+        let mut sites: Vec<(&String, &u64)> = usage.per_host.iter().collect();
+        sites.sort_by(|a, b| b.1.cmp(a.1));
+        let top: Vec<String> = sites.iter().take(8).map(|(h, s)| format!("{h} {}", minutes(**s))).collect();
+        println!("Top sites  {}", top.join(", "));
+    }
+
+    let mode = match policy.default_policy {
+        DefaultPolicy::Deny => "only the sites below",
+        DefaultPolicy::Allow => "everything except blocked sites",
+    };
+    println!("Allowed    {mode}");
+    let show = |label: &str, list: &[String]| {
+        if !list.is_empty() {
+            println!("{label:<10} {}", list.join(", "));
+        }
+    };
+    show("Websites", &policy.allowed_domains);
+    show("Blocked", &policy.blocked_domains);
+    show("Channels", &policy.youtube.allowed_channels);
+    show("Own chan.", &policy.youtube.managed_channels);
+    Ok(())
+}

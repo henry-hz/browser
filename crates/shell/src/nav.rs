@@ -36,7 +36,7 @@ fn host(url: &Url) -> String {
 
 /// A YouTube frame inside a tab whose page is YouTube Studio.
 fn studio_subframe(browser: &Browser, url: &str) -> bool {
-    let studio = state::get().policy.manages_channels()
+    let studio = state::get().policy().manages_channels()
         && browser.main_frame().and_then(|f| frame_url(&f)).is_some_and(|u| host(&u) == STUDIO_HOST);
     studio && Url::parse(url).is_ok_and(|u| u.scheme() == "https" && is_youtube_host(&host(&u)))
 }
@@ -57,9 +57,9 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
     if kind == FrameKind::Sub && studio_subframe(browser, url) {
         return false;
     }
-    let verdict = match s.policy.evaluate(url, kind) {
+    let verdict = match s.policy().evaluate(url, kind) {
         Verdict::CheckVideo(id) => match s.resolver.cached(&id) {
-            Some(info) => s.policy.video_verdict(&info),
+            Some(info) => s.policy().video_verdict(&info),
             None => {
                 // Unknown channel: cancel now, resolve off-thread, then retry or block.
                 let frame = (kind == FrameKind::Sub).then(|| frame_id(frame));
@@ -88,9 +88,9 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
 pub fn address_changed(browser: &Browser, url: &str) {
     let s = state::get();
     let id = browser.identifier();
-    let verdict = match s.policy.evaluate(url, FrameKind::Main) {
+    let verdict = match s.policy().evaluate(url, FrameKind::Main) {
         Verdict::CheckVideo(video) => match s.resolver.cached(&video) {
-            Some(info) => s.policy.video_verdict(&info),
+            Some(info) => s.policy().video_verdict(&info),
             None => return tasks::load(id, None, url.to_string()),
         },
         v => v,
@@ -106,7 +106,7 @@ fn spawn_video_check(browser_id: i32, frame: Option<String>, url: String, video:
     std::thread::spawn(move || {
         let s = state::get();
         let next = match s.resolver.resolve(&video) {
-            Ok(info) => match s.policy.video_verdict(&info) {
+            Ok(info) => match s.policy().video_verdict(&info) {
                 Verdict::Allow => url,
                 Verdict::Deny(reason) => blocked_url(&url, &reason),
                 Verdict::CheckVideo(_) => return,
@@ -143,11 +143,11 @@ fn managed_page(url: &Url) -> bool {
         YtRoute::Channel(ChannelRef::Handle(h)) => Some(ChannelInfo { handle: Some(h), ..Default::default() }),
         _ => None,
     };
-    info.is_some_and(|i| s.policy.channel_managed(&i))
+    info.is_some_and(|i| s.policy().channel_managed(&i))
 }
 
 pub fn load_start(frame: &Frame) {
-    if state::get().policy.youtube_restricted() && youtube_site_page(frame).is_some() {
+    if state::get().policy().youtube_restricted() && youtube_site_page(frame).is_some() {
         run_js(frame, NAV_LOCK_JS);
     }
 }
@@ -202,7 +202,8 @@ const NAV_LOCK_JS: &str = r#"(function () {
 /// CSS hiding is cosmetic (YouTube's markup changes); navigation checks are the
 /// real enforcement.
 fn youtube_css_js(own_channel: bool) -> String {
-    let yt = &state::get().policy.youtube;
+    let policy = state::get().policy();
+    let yt = &policy.youtube;
     let mut css: Vec<&str> = Vec::new();
     if !yt.allow_comments && !own_channel {
         css.push("ytd-comments, #comments, ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer");

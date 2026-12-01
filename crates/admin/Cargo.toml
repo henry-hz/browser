@@ -1,0 +1,17 @@
+[package]
+name = "safe-browser-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line tool for parents: change Safe Browser's sites and screen time (e.g. over SSH)"
+
+[[bin]]
+name = "safe-browser-admin"
+path = "src/main.rs"
+
+[dependencies]
+policy = { workspace = true }
+# preserve_order keeps the policy file's key order when the tool rewrites it.
+serde_json = { workspace = true, features = ["preserve_order"] }
+url = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

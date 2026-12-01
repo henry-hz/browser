@@ -1,9 +1,13 @@
-//! Screen-time ticker on the UI thread: counts time while the window is focused.
+//! Ticker on the UI thread: counts screen time while the window is focused, and
+//! picks up edits to the policy file (the parent changes it remotely over SSH).
 
-use crate::{state, ui};
+use crate::pages::{START_URL, TIMEUP_URL};
+use crate::{nav, state, ui};
 use cef::*;
+use policy::{FrameKind, Verdict};
 
 const TICK_SECS: u64 = 15;
+const BLOCKED_PREFIX: &str = "safe://blocked/";
 
 pub fn start() {
     schedule(0);
@@ -30,9 +34,46 @@ fn tick() {
     if let Some(host) = ui::active_host() {
         s.record_usage(TICK_SECS, host.as_deref());
     }
+    if s.reload_policy() {
+        apply_new_policy();
+    }
     let remaining = s.remaining_secs();
     ui::set_remaining(remaining);
     if remaining == Some(0) {
         ui::show_time_up();
     }
+}
+
+/// Re-check every open tab against the new rules: pages that are now off-limits
+/// are blocked, blocked pages that are now allowed open, and the built-in pages
+/// refresh (site list, time left).
+fn apply_new_policy() {
+    let s = state::get();
+    for (browser, url) in ui::tab_pages() {
+        let Some(frame) = browser.main_frame() else { continue };
+        let load = |u: &str| frame.load_url(Some(&CefString::from(u)));
+        if url.starts_with(TIMEUP_URL) {
+            if !s.time_up() {
+                load(START_URL);
+            }
+        } else if url.starts_with(START_URL) {
+            browser.reload();
+        } else if let Some(target) = blocked_target(&url) {
+            if !matches!(s.policy().evaluate(&target, FrameKind::Main), Verdict::Deny(_)) {
+                load(&target);
+            }
+        } else if url.starts_with("http") {
+            nav::address_changed(&browser, &url);
+        }
+    }
+}
+
+/// The page a "Zone locked" page stands in for (web pages only).
+fn blocked_target(url: &str) -> Option<String> {
+    if !url.starts_with(BLOCKED_PREFIX) {
+        return None;
+    }
+    let u = url::Url::parse(url).ok()?;
+    let target = u.query_pairs().find(|(k, _)| k == "url")?.1.into_owned();
+    target.starts_with("http").then_some(target)
 }

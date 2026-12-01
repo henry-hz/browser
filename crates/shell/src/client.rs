@@ -170,7 +170,7 @@ wrap_download_handler! {
             _url: Option<&CefString>,
             _request_method: Option<&CefString>,
         ) -> i32 {
-            state::get().policy.downloads as i32
+            state::get().policy().downloads as i32
         }
 
         fn on_before_download(
@@ -182,7 +182,7 @@ wrap_download_handler! {
         ) -> i32 {
             match callback {
                 // Empty path + dialog: the user picks where to save.
-                Some(cb) if state::get().policy.downloads => {
+                Some(cb) if state::get().policy().downloads => {
                     cb.cont(Some(&CefString::from("")), 1);
                     1
                 }
@@ -220,7 +220,7 @@ wrap_keyboard_handler! {
                 || (ctrl && shift && matches!(key, 0x49 | 0x4A | 0x43))
                 || (ctrl && key == 0x55);
             if dev_key {
-                if state::get().policy.devtools && key == 0x7B
+                if state::get().policy().devtools && key == 0x7B
                     && let Some(host) = browser.and_then(|b| b.host())
                 {
                     host.show_dev_tools(Some(&WindowInfo::default()), None, None, None);

@@ -444,6 +444,11 @@ pub fn set_remaining(remaining: Option<u64>) {
     show_energy();
 }
 
+/// Every tab's browser and current URL.
+pub fn tab_pages() -> Vec<(Browser, String)> {
+    with(|ui| ui.tabs.iter().filter_map(|t| Some((t.browser.clone()?, t.url.clone()))).collect())
+}
+
 pub fn show_time_up() {
     let browsers: Vec<Browser> = with(|ui| {
         ui.tabs

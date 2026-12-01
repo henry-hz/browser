@@ -228,3 +228,18 @@ fn usage_accounting_and_day_rollover() {
     assert_eq!((u.date.as_str(), u.seconds), ("2026-12-02", 10));
     assert!(u.per_host.is_empty());
 }
+
+#[test]
+fn extra_minutes_apply_to_their_date_only() {
+    let p = Policy::from_json(
+        r#"{"daily_limit_minutes": 60, "extra_minutes": {"2026-12-01": 30, "2026-12-02": -90}}"#,
+    )
+    .expect("valid");
+    assert_eq!(p.limit_on("2026-12-01"), Some(90));
+    assert_eq!(p.limit_on("2026-12-02"), Some(0), "never below zero");
+    assert_eq!(p.limit_on("2026-12-03"), Some(60));
+    let unlimited = Policy::from_json(r#"{"extra_minutes": {"2026-12-01": 30}}"#).expect("valid");
+    assert_eq!(unlimited.limit_on("2026-12-01"), None);
+    assert!(Policy::from_json(r#"{"extra_minutes": {"today": 30}}"#).is_err());
+    assert!(Policy::from_json(r#"{"extra_minutes": {"2026-12-01": 5000}}"#).is_err());
+}

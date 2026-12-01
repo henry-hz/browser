@@ -41,8 +41,8 @@ fn main() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
 
-    let (policy, policy_error) = state::load_policy();
-    if let Some(e) = &policy_error {
+    let active = state::load_policy();
+    if let Some(e) = &active.error {
         eprintln!("policy error, everything is blocked: {e}");
     }
     let data_dir = state::data_dir();
@@ -50,7 +50,8 @@ fn main() -> ExitCode {
         eprintln!("cannot create {}: {e}", data_dir.display());
         return ExitCode::FAILURE;
     }
-    let api_key = policy
+    let api_key = active
+        .policy
         .youtube
         .api_key
         .clone()
@@ -58,8 +59,7 @@ fn main() -> ExitCode {
     state::init(state::Shared {
         resolver: youtube::Resolver::new(api_key),
         usage: Mutex::new(state::load_usage(&data_dir)),
-        policy,
-        policy_error,
+        active: std::sync::RwLock::new(active),
         data_dir: data_dir.clone(),
     });
 

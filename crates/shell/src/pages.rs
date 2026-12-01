@@ -220,7 +220,7 @@ fn section(n: usize, title: &str) -> String {
 /// Ring gauge of today's remaining screen time.
 fn energy_ring() -> String {
     let s = state::get();
-    let (label, pct, color) = match (s.remaining_secs(), s.policy.daily_limit_minutes) {
+    let (label, pct, color) = match (s.remaining_secs(), s.policy().limit_on(&state::today())) {
         (Some(secs), Some(limit)) if limit > 0 => {
             let min = secs.div_ceil(60);
             let pct = (secs as f64 / (limit as f64 * 60.0) * 100.0).clamp(0.0, 100.0);
@@ -243,14 +243,14 @@ fn energy_ring() -> String {
 
 fn start_page() -> String {
     let s = state::get();
-    let p = &s.policy;
+    let p = s.policy();
     let mut body = format!(
         "<section class=hero><div><p class=kicker id=greet>Systems online</p>\
          <h1>Choose your destination</h1>\
          <p class=sub>Every place here is cleared for launch.</p></div>{}</section>",
         energy_ring()
     );
-    if let Some(e) = &s.policy_error {
+    if let Some(e) = &s.policy_error() {
         body += &format!(
             "<div class=error><b>The browser settings could not be loaded</b>, so everything is \
              blocked until a parent fixes them.<br><code>{}</code></div>",

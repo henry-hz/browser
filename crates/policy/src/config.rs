@@ -5,6 +5,7 @@
 //! falls back to [`Policy::lockdown`] (deny everything) rather than guessing.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -68,6 +69,10 @@ pub struct Policy {
     /// Minutes of active browsing per local day. `None` = unlimited.
     #[serde(default)]
     pub daily_limit_minutes: Option<u32>,
+    /// Extra (or, when negative, fewer) minutes on top of the daily limit for one
+    /// local date, `YYYY-MM-DD`. Lets a parent grant time for today only.
+    #[serde(default)]
+    pub extra_minutes: BTreeMap<String, i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +102,16 @@ impl Policy {
             devtools: false,
             extensions: false,
             daily_limit_minutes: None,
+            extra_minutes: BTreeMap::new(),
         }
+    }
+
+    /// Minutes allowed on `date` (`YYYY-MM-DD`): the daily limit plus that day's
+    /// extra minutes, never below zero. `None` = unlimited.
+    pub fn limit_on(&self, date: &str) -> Option<u32> {
+        let base = i64::from(self.daily_limit_minutes?);
+        let extra = i64::from(self.extra_minutes.get(date).copied().unwrap_or(0));
+        Some((base + extra).max(0) as u32)
     }
 
     pub fn load(path: &Path) -> Result<Self, PolicyError> {
@@ -122,6 +136,14 @@ impl Policy {
         {
             return err(format!("daily_limit_minutes must be 0..=1440, got {m}"));
         }
+        for (date, &m) in &self.extra_minutes {
+            if !is_date(date) {
+                return err(format!("extra_minutes: \"{date}\" must be a date like \"2026-12-01\""));
+            }
+            if !(-1440..=1440).contains(&m) {
+                return err(format!("extra_minutes[{date}] must be -1440..=1440, got {m}"));
+            }
+        }
         self.allowed_domains = normalize_domains(&self.allowed_domains, "allowed_domains")?;
         self.blocked_domains = normalize_domains(&self.blocked_domains, "blocked_domains")?;
 
@@ -139,23 +161,32 @@ impl Policy {
     }
 }
 
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, &c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })
+}
+
 fn normalize_domains(list: &[String], field: &str) -> Result<Vec<String>, PolicyError> {
     list.iter()
-        .map(|raw| {
-            let d = raw.trim().to_ascii_lowercase();
-            let d = d.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.');
-            let valid = !d.is_empty()
-                && d.len() <= 253
-                && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-                && !d.contains("..")
-                && (d.contains('.') || d == "localhost");
-            if valid {
-                Ok(d.to_string())
-            } else {
-                err(format!("{field}: \"{raw}\" is not a bare domain like \"example.org\""))
-            }
-        })
+        .map(|raw| normalize_domain(raw).map_err(|e| PolicyError(format!("{field}: {e}"))))
         .collect()
+}
+
+/// Bare domain, lowercased: `"*.Example.org."` → `"example.org"`.
+pub fn normalize_domain(raw: &str) -> Result<String, PolicyError> {
+    let d = raw.trim().to_ascii_lowercase();
+    let d = d.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.');
+    let valid = !d.is_empty()
+        && d.len() <= 253
+        && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !d.contains("..")
+        && (d.contains('.') || d == "localhost");
+    if valid {
+        Ok(d.to_string())
+    } else {
+        err(format!("\"{raw}\" is not a bare domain like \"example.org\""))
+    }
 }
 
 fn normalize_channels(list: &[String], field: &str) -> Result<Vec<String>, PolicyError> {
