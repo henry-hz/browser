@@ -1,13 +1,17 @@
 {
   "default_policy": "deny",
   "allowed_domains": [
-    "wikipedia.org",
-    "wikimedia.org",
-    "khanacademy.org"
+    "khanacademy.org",
+    "grokipedia.com",
+    "brilliant.org",
+    "mail.google.com",
+    "gmail.com",
+    "kolel.org"
   ],
   "blocked_domains": [],
   "youtube": {
-    "allowed_channels": ["@khanacademy", "@crashcourse", "UC4a-Gbdw7vOaccHmFo40b9g", "@yossimtbbike"],
+    "allowed_channels": ["@khanacademy"],
+    "managed_channels": ["@yossimtbbike"],
     "allow_search": false,
     "allow_shorts": false,
     "allow_comments": false,

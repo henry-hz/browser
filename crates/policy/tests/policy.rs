@@ -181,6 +181,38 @@ fn video_verdict_matches_id_or_handle() {
     assert!(denied(p.video_verdict(&ChannelInfo::default())));
 }
 
+#[test]
+fn managed_channels_unlock_signin_studio_and_comments() {
+    let p = Policy::from_json(
+        r#"{"youtube":{"allowed_channels":["@good"],"managed_channels":["@Mine"]}}"#,
+    )
+    .unwrap();
+    let v = |u: &str| p.evaluate(u, MAIN);
+    assert_eq!(p.youtube.managed_channels, vec!["@mine"]);
+    assert_eq!(v("https://www.youtube.com/@mine/videos"), Verdict::Allow);
+    assert_eq!(v("https://studio.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx/videos"), Verdict::Allow);
+    assert_eq!(v("https://accounts.google.com/ServiceLogin?service=youtube"), Verdict::Allow);
+    assert_eq!(v("https://accounts.youtube.com/accounts/SetSID"), Verdict::Allow);
+    assert_eq!(v("https://www.youtube.com/signin?action_handle_signin=true"), Verdict::Allow);
+    assert_eq!(v("https://www.youtube.com/account"), Verdict::Allow);
+    assert!(denied(v("https://mail.google.com/")), "only sign-in, not the rest of Google");
+    assert!(denied(v("https://myaccount.google.com/")));
+    assert!(denied(v("https://www.youtube.com/@other")));
+
+    let mine = ChannelInfo { handle: Some("@mine".into()), ..Default::default() };
+    let good = ChannelInfo { handle: Some("@good".into()), ..Default::default() };
+    assert_eq!(p.video_verdict(&mine), Verdict::Allow, "own videos are watchable");
+    assert!(p.channel_managed(&mine));
+    assert!(!p.channel_managed(&good), "approved is not the same as owned");
+
+    // Without managed channels none of this is reachable.
+    let b = base();
+    assert!(denied(b.evaluate("https://studio.youtube.com/", MAIN)));
+    assert!(denied(b.evaluate("https://accounts.google.com/ServiceLogin", MAIN)));
+    assert!(denied(b.evaluate("https://www.youtube.com/signin", MAIN)));
+    assert!(Policy::from_json(r#"{"youtube":{"managed_channels":["bad handle"]}}"#).is_err());
+}
+
 // ---- usage --------------------------------------------------------------------
 
 #[test]

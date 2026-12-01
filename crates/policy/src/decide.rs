@@ -9,6 +9,12 @@ use url::Url;
 pub const INTERNAL_SCHEME: &str = "safe";
 pub const INTERNAL_PAGES: [&str; 3] = ["start", "blocked", "timeup"];
 
+/// Opened up only when the policy has `managed_channels`: signing in to Google
+/// and running the channel in YouTube Studio.
+pub const GOOGLE_SIGNIN_HOST: &str = "accounts.google.com";
+pub const STUDIO_HOST: &str = "studio.youtube.com";
+const YOUTUBE_ACCOUNT_HOST: &str = "accounts.youtube.com";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     Main,
@@ -61,15 +67,30 @@ impl Policy {
     }
 
     pub fn youtube_restricted(&self) -> bool {
-        !self.youtube.allowed_channels.is_empty()
+        !self.youtube.allowed_channels.is_empty() || self.manages_channels()
     }
 
-    pub fn channel_allowed(&self, info: &ChannelInfo) -> bool {
-        self.youtube.allowed_channels.iter().any(|entry| {
+    /// Whether the child runs a channel of their own (see `managed_channels`).
+    pub fn manages_channels(&self) -> bool {
+        !self.youtube.managed_channels.is_empty()
+    }
+
+    fn channel_listed(list: &[String], info: &ChannelInfo) -> bool {
+        list.iter().any(|entry| {
             info.id.as_deref() == Some(entry.as_str())
                 || info.handle.as_deref().map(str::to_ascii_lowercase).as_deref()
                     == Some(entry.as_str())
         })
+    }
+
+    /// Watchable: approved or managed.
+    pub fn channel_allowed(&self, info: &ChannelInfo) -> bool {
+        Self::channel_listed(&self.youtube.allowed_channels, info) || self.channel_managed(info)
+    }
+
+    /// One of the child's own channels: comments are shown on its pages and videos.
+    pub fn channel_managed(&self, info: &ChannelInfo) -> bool {
+        Self::channel_listed(&self.youtube.managed_channels, info)
     }
 
     /// Decide whether `url` may be loaded into a frame of the given kind.
@@ -109,6 +130,12 @@ impl Policy {
         if is_youtube_host(&host) {
             return self.evaluate_youtube(&parsed, &host, frame, depth);
         }
+        if host == GOOGLE_SIGNIN_HOST
+            && self.manages_channels()
+            && !Self::domain_listed(&self.blocked_domains, &host)
+        {
+            return Verdict::Allow;
+        }
         if self.host_allowed(&host) {
             Verdict::Allow
         } else {
@@ -121,6 +148,13 @@ impl Policy {
         let restricted = self.youtube_restricted();
         if Self::domain_listed(&self.blocked_domains, host) {
             return deny("YouTube is blocked.");
+        }
+        if matches!(host, STUDIO_HOST | YOUTUBE_ACCOUNT_HOST) {
+            return if self.manages_channels() {
+                Verdict::Allow
+            } else {
+                deny("YouTube Studio and YouTube accounts are turned off.")
+            };
         }
         if !restricted && !self.host_allowed(host) {
             return deny("YouTube is not on the list of allowed websites.");
@@ -161,6 +195,8 @@ impl Policy {
                 deny("The YouTube home page and feeds are turned off. Use the start page to pick a channel.")
             }
             YtRoute::Playlist => deny("Playlists can mix channels, so they are turned off."),
+            YtRoute::Account if self.manages_channels() => Verdict::Allow,
+            YtRoute::Account => deny("Signing in to YouTube is turned off."),
             YtRoute::Redirect(_) => unreachable!("handled above"),
             YtRoute::Other => deny("This part of YouTube is not available."),
         }

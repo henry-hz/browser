@@ -6,12 +6,17 @@
 //! * `address_changed` — backstop: if an in-page navigation slips past the lock,
 //!   it is re-issued as a real navigation (or blocked) before the new video plays.
 //! * `load_end` — cosmetic YouTube tweaks (hide comments/Shorts/search).
+//!
+//! YouTube Studio (only reachable with `managed_channels`) is left alone: no lock,
+//! no hiding, and its own YouTube frames (previews of possibly private uploads,
+//! which the channel check cannot resolve) are allowed.
 
 use crate::pages::{TIMEUP_URL, blocked_url};
 use crate::{state, tasks};
 use cef::*;
-use policy::youtube_url::is_youtube_host;
-use policy::{FrameKind, Verdict};
+use policy::youtube_url::{ChannelRef, YtRoute, is_youtube_host, route};
+use policy::{ChannelInfo, FrameKind, STUDIO_HOST, Verdict};
+use url::Url;
 
 fn frame_kind(frame: &Frame) -> FrameKind {
     if frame.is_main() != 0 { FrameKind::Main } else { FrameKind::Sub }
@@ -19,6 +24,21 @@ fn frame_kind(frame: &Frame) -> FrameKind {
 
 fn frame_id(frame: &Frame) -> String {
     CefString::from(&frame.identifier()).to_string()
+}
+
+fn frame_url(frame: &Frame) -> Option<Url> {
+    Url::parse(&CefString::from(&frame.url()).to_string()).ok()
+}
+
+fn host(url: &Url) -> String {
+    url.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// A YouTube frame inside a tab whose page is YouTube Studio.
+fn studio_subframe(browser: &Browser, url: &str) -> bool {
+    let studio = state::get().policy.manages_channels()
+        && browser.main_frame().and_then(|f| frame_url(&f)).is_some_and(|u| host(&u) == STUDIO_HOST);
+    studio && Url::parse(url).is_ok_and(|u| u.scheme() == "https" && is_youtube_host(&host(&u)))
 }
 
 /// Returns `true` to cancel the navigation.
@@ -34,6 +54,9 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
         return true;
     }
 
+    if kind == FrameKind::Sub && studio_subframe(browser, url) {
+        return false;
+    }
     let verdict = match s.policy.evaluate(url, kind) {
         Verdict::CheckVideo(id) => match s.resolver.cached(&id) {
             Some(info) => s.policy.video_verdict(&info),
@@ -101,26 +124,37 @@ fn spawn_video_check(browser_id: i32, frame: Option<String>, url: String, video:
     });
 }
 
-fn youtube_main_frame(frame: &Frame) -> bool {
+/// Main frame of YouTube's public site (not Studio or the sign-in hand-off).
+fn youtube_site_page(frame: &Frame) -> Option<Url> {
     if frame.is_main() == 0 {
-        return false;
+        return None;
     }
-    let url = CefString::from(&frame.url()).to_string();
-    url::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|h| is_youtube_host(&h))
+    let url = frame_url(frame)?;
+    let h = host(&url);
+    (is_youtube_host(&h) && h != STUDIO_HOST && !h.starts_with("accounts.")).then_some(url)
+}
+
+/// A page or video of one of the child's own channels.
+fn managed_page(url: &Url) -> bool {
+    let s = state::get();
+    let info = match route(url) {
+        YtRoute::Watch(id) | YtRoute::Embed(id) => s.resolver.cached(&id),
+        YtRoute::Channel(ChannelRef::Id(id)) => Some(ChannelInfo { id: Some(id), ..Default::default() }),
+        YtRoute::Channel(ChannelRef::Handle(h)) => Some(ChannelInfo { handle: Some(h), ..Default::default() }),
+        _ => None,
+    };
+    info.is_some_and(|i| s.policy.channel_managed(&i))
 }
 
 pub fn load_start(frame: &Frame) {
-    if state::get().policy.youtube_restricted() && youtube_main_frame(frame) {
+    if state::get().policy.youtube_restricted() && youtube_site_page(frame).is_some() {
         run_js(frame, NAV_LOCK_JS);
     }
 }
 
 pub fn load_end(frame: &Frame) {
-    if youtube_main_frame(frame) {
-        run_js(frame, &youtube_css_js());
+    if let Some(url) = youtube_site_page(frame) {
+        run_js(frame, &youtube_css_js(managed_page(&url)));
     }
     #[cfg(debug_assertions)]
     dev_script(frame);
@@ -167,10 +201,10 @@ const NAV_LOCK_JS: &str = r#"(function () {
 
 /// CSS hiding is cosmetic (YouTube's markup changes); navigation checks are the
 /// real enforcement.
-fn youtube_css_js() -> String {
+fn youtube_css_js(own_channel: bool) -> String {
     let yt = &state::get().policy.youtube;
     let mut css: Vec<&str> = Vec::new();
-    if !yt.allow_comments {
+    if !yt.allow_comments && !own_channel {
         css.push("ytd-comments, #comments, ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer");
     }
     if !yt.allow_shorts {

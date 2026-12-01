@@ -5,9 +5,12 @@
 
 use crate::client::SafeClient;
 use crate::pages::{START_URL, TIMEUP_URL};
-use crate::{state, toolbar};
+use crate::{state, tasks, theme, toolbar};
 use cef::*;
 use std::sync::Mutex;
+
+mod style;
+use style::{restyle, show_energy, style_tabs};
 
 const APP_NAME: &str = "Safe Browser";
 const TAB_TITLE_CHARS: usize = 22;
@@ -23,6 +26,8 @@ pub enum Action {
     FocusAddress,
     Select(u32),
     Open(String),
+    /// Re-apply our colors after CEF resets them on a theme change.
+    Restyle,
 }
 
 struct Tab {
@@ -39,6 +44,11 @@ struct Ui {
     address: Option<Textfield>,
     strip: Option<Panel>,
     content: Option<Panel>,
+    toolbar: Option<Panel>,
+    /// Toolbar buttons and the brand label: styled on every theme reset.
+    chrome_buttons: Vec<LabelButton>,
+    brand: Option<LabelButton>,
+    energy: Option<LabelButton>,
     tabs: Vec<Tab>,
     /// Browsers reported by `on_browser_created` before their tab was registered.
     early: Vec<(u32, Browser)>,
@@ -54,6 +64,10 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     address: None,
     strip: None,
     content: None,
+    toolbar: None,
+    chrome_buttons: Vec::new(),
+    brand: None,
+    energy: None,
     tabs: Vec::new(),
     early: Vec::new(),
     active: None,
@@ -86,6 +100,11 @@ wrap_window_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 1200, height: 800 }
         }
+
+        /// CEF has just reset per-view colors; restyle once it has finished.
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            tasks::action(Action::Restyle);
+        }
     }
 
     impl PanelDelegate {}
@@ -94,6 +113,7 @@ wrap_window_delegate! {
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else { return };
             build(window.clone());
+            window.theme_changed();
             window.show();
             let first = if state::get().time_up() { TIMEUP_URL } else { START_URL };
             open_tab(first);
@@ -125,6 +145,12 @@ wrap_window_delegate! {
             hosts.iter().fold(1, |all, h| all & h.try_close_browser())
         }
 
+        fn on_theme_colors_changed(&self, window: Option<&mut Window>, _chrome_theme: i32) {
+            if let Some(window) = window {
+                theme::apply_window_colors(window);
+            }
+        }
+
         fn window_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
         }
@@ -140,17 +166,24 @@ fn build(window: Window) {
         ..Default::default()
     };
     let root = window.set_to_box_layout(Some(&vbox));
-    let (Some(strip), Some((toolbar, address)), Some(content)) =
+    let (Some(strip), Some(bar), Some(content)) =
         (panel_create(None), toolbar::build(), panel_create(None))
     else {
         return;
     };
-    strip.set_to_box_layout(Some(&toolbar::hbox(2)));
+    let mut strip_layout = toolbar::hbox(4);
+    strip_layout.inside_border_vertical_spacing = 0;
+    strip.set_to_box_layout(Some(&strip_layout));
     content.set_to_fill_layout();
+    let brand = toolbar::button("◈ SAFE·BROWSER", Action::Home);
+    if let Some(b) = &brand {
+        b.set_tooltip_text(Some(&s("Home base")));
+        strip.add_child_view(Some(&mut View::from(b)));
+    }
 
     let mut content_view = View::from(&content);
     window.add_child_view(Some(&mut View::from(&strip)));
-    window.add_child_view(Some(&mut View::from(&toolbar)));
+    window.add_child_view(Some(&mut View::from(&bar.panel)));
     window.add_child_view(Some(&mut content_view));
     if let Some(root) = root {
         root.set_flex_for_view(Some(&mut content_view), 1);
@@ -159,10 +192,15 @@ fn build(window: Window) {
 
     with(|ui| {
         ui.window = Some(window);
-        ui.address = address;
+        ui.address = bar.address;
         ui.strip = Some(strip);
         ui.content = Some(content);
+        ui.toolbar = Some(bar.panel);
+        ui.chrome_buttons = bar.buttons;
+        ui.brand = brand;
+        ui.energy = bar.energy;
     });
+    restyle();
 }
 
 // ---- tabs ---------------------------------------------------------------------
@@ -233,19 +271,19 @@ fn activate(id: u32) {
     let Some((tabs, address, window, url)) = with(|ui| {
         let url = ui.tabs.iter().find(|t| t.id == id)?.url.clone();
         ui.active = Some(id);
-        let tabs: Vec<_> = ui.tabs.iter().map(|t| (t.id, t.view.clone(), t.button.clone())).collect();
+        let tabs: Vec<_> = ui.tabs.iter().map(|t| (t.id, t.view.clone())).collect();
         Some((tabs, ui.address.clone(), ui.window.clone(), url))
     }) else {
         return;
     };
-    for (tab_id, view, button) in &tabs {
+    for (tab_id, view) in &tabs {
         let on = *tab_id == id;
         view.set_visible(on as i32);
-        button.set_font_list(Some(&s(if on { "Sans, Bold 13px" } else { "Sans, 13px" })));
         if on {
             view.request_focus();
         }
     }
+    style_tabs(Some(id));
     if let Some(a) = address {
         a.set_text(Some(&s(&url)));
     }
@@ -313,6 +351,7 @@ pub fn run(action: Action) {
         }
         Action::Select(id) => activate(id),
         Action::Open(url) => open_tab(&url),
+        Action::Restyle => restyle(),
     }
 }
 
@@ -402,6 +441,7 @@ pub fn active_host() -> Option<Option<String>> {
 pub fn set_remaining(remaining: Option<u64>) {
     with(|ui| ui.remaining = remaining);
     refresh_title();
+    show_energy();
 }
 
 pub fn show_time_up() {

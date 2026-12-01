@@ -25,6 +25,11 @@ pub struct YoutubePolicy {
     /// Empty = YouTube is treated like any other domain (see `allowed_domains`).
     #[serde(default)]
     pub allowed_channels: Vec<String>,
+    /// Channels the child owns and runs. They are watchable like allowed channels,
+    /// and additionally unlock Google sign-in, YouTube Studio, YouTube account
+    /// settings, and comments on these channels' own pages and videos.
+    #[serde(default)]
+    pub managed_channels: Vec<String>,
     #[serde(default)]
     pub allow_search: bool,
     #[serde(default)]
@@ -121,11 +126,8 @@ impl Policy {
         self.blocked_domains = normalize_domains(&self.blocked_domains, "blocked_domains")?;
 
         let yt = &mut self.youtube;
-        yt.allowed_channels = yt
-            .allowed_channels
-            .iter()
-            .map(|c| normalize_channel(c))
-            .collect::<Result<_, _>>()?;
+        yt.allowed_channels = normalize_channels(&yt.allowed_channels, "allowed_channels")?;
+        yt.managed_channels = normalize_channels(&yt.managed_channels, "managed_channels")?;
         if let Some(key) = &yt.api_key {
             let ok = (10..=100).contains(&key.len())
                 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
@@ -156,6 +158,12 @@ fn normalize_domains(list: &[String], field: &str) -> Result<Vec<String>, Policy
         .collect()
 }
 
+fn normalize_channels(list: &[String], field: &str) -> Result<Vec<String>, PolicyError> {
+    list.iter()
+        .map(|c| normalize_channel(c).map_err(|e| PolicyError(format!("youtube.{field}: {e}"))))
+        .collect()
+}
+
 /// `UCxxxxxxxxxxxxxxxxxxxxxx` (kept as-is) or `@handle` (lowercased).
 pub fn normalize_channel(raw: &str) -> Result<String, PolicyError> {
     let c = raw.trim();
@@ -170,6 +178,6 @@ pub fn normalize_channel(raw: &str) -> Result<String, PolicyError> {
         return Ok(format!("@{}", h.to_ascii_lowercase()));
     }
     err(format!(
-        "youtube.allowed_channels: \"{raw}\" must be a channel ID (UC…, 24 chars) or a handle (@name)"
+        "\"{raw}\" must be a channel ID (UC…, 24 chars) or a handle (@name)"
     ))
 }

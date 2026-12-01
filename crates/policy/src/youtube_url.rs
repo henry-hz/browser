@@ -25,6 +25,8 @@ pub enum YtRoute {
     /// Home-like feeds: subscriptions, trending, hashtags, explore…
     Feed,
     Playlist,
+    /// Sign-in/out hand-off and account settings (`/signin`, `/logout`, `/account…`).
+    Account,
     /// `youtube.com/redirect?q=…` — an outbound link; the target is what matters.
     Redirect(Option<String>),
     Other,
@@ -74,6 +76,8 @@ pub fn route(url: &Url) -> YtRoute {
         ["feed" | "hashtag" | "gaming" | "trending" | "explore" | "podcasts", ..] => YtRoute::Feed,
         ["playlist", ..] => YtRoute::Playlist,
         ["redirect", ..] => YtRoute::Redirect(query("q")),
+        ["signin" | "signin_passive" | "logout", ..] => YtRoute::Account,
+        [first, ..] if first.starts_with("account") => YtRoute::Account,
         ["channel", id, ..] => YtRoute::Channel(ChannelRef::Id((*id).to_string())),
         ["c" | "user", name, ..] => YtRoute::Channel(ChannelRef::Legacy((*name).to_string())),
         [first, ..] if first.starts_with('@') => {

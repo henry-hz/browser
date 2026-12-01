@@ -7,6 +7,7 @@ mod nav;
 mod pages;
 mod state;
 mod tasks;
+mod theme;
 mod timer;
 mod toolbar;
 mod ui;
