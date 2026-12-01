@@ -1,0 +1,198 @@
+use policy::youtube_url::{ChannelRef, YtRoute, route};
+use policy::{ChannelInfo, FrameKind, Policy, Usage, Verdict};
+use url::Url;
+
+const MAIN: FrameKind = FrameKind::Main;
+
+fn base() -> Policy {
+    Policy::from_json(
+        r#"{
+            "allowed_domains": ["wikipedia.org", "*.KhanAcademy.org"],
+            "blocked_domains": ["bad.wikipedia.org"],
+            "youtube": { "allowed_channels": ["UCxxxxxxxxxxxxxxxxxxxxxx", "@GoodChannel"] },
+            "daily_limit_minutes": 60
+        }"#,
+    )
+    .expect("valid policy")
+}
+
+fn denied(v: Verdict) -> bool {
+    matches!(v, Verdict::Deny(_))
+}
+
+// ---- validation ---------------------------------------------------------------
+
+#[test]
+fn shipped_example_policy_is_valid() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/policy.json");
+    Policy::load(std::path::Path::new(path)).expect("config/policy.json must validate");
+}
+
+#[test]
+fn rejects_unknown_fields_and_bad_values() {
+    assert!(Policy::from_json(r#"{"alowed_domains": []}"#).is_err(), "typo must not be ignored");
+    assert!(Policy::from_json(r#"{"extensions": true}"#).is_err());
+    assert!(Policy::from_json(r#"{"daily_limit_minutes": 5000}"#).is_err());
+    assert!(Policy::from_json(r#"{"allowed_domains": ["https://x.org/path"]}"#).is_err());
+    assert!(Policy::from_json(r#"{"allowed_domains": ["nodot"]}"#).is_err());
+    assert!(Policy::from_json(r#"{"youtube": {"allowed_channels": ["UCshort"]}}"#).is_err());
+    assert!(Policy::from_json(r#"{"youtube": {"api_key": "bad key!"}}"#).is_err());
+    assert!(Policy::from_json("not json").is_err());
+}
+
+#[test]
+fn normalizes_domains_and_handles() {
+    let p = base();
+    assert_eq!(p.allowed_domains, vec!["wikipedia.org", "khanacademy.org"]);
+    assert!(p.youtube.allowed_channels.contains(&"@goodchannel".to_string()));
+}
+
+#[test]
+fn lockdown_denies_everything_external() {
+    let p = Policy::lockdown();
+    assert!(denied(p.evaluate("https://wikipedia.org/", MAIN)));
+    assert!(denied(p.evaluate("https://www.youtube.com/watch?v=dQw4w9WgXcQ", MAIN)));
+    assert_eq!(p.evaluate("safe://start/", MAIN), Verdict::Allow);
+}
+
+// ---- domains & schemes --------------------------------------------------------
+
+#[test]
+fn domain_allowlist_with_subdomains() {
+    let p = base();
+    assert_eq!(p.evaluate("https://en.wikipedia.org/wiki/Rust", MAIN), Verdict::Allow);
+    assert_eq!(p.evaluate("https://wikipedia.org/", MAIN), Verdict::Allow);
+    assert_eq!(p.evaluate("https://WWW.KhanAcademy.org./math", MAIN), Verdict::Allow);
+    assert!(denied(p.evaluate("https://bad.wikipedia.org/", MAIN)), "blocklist wins");
+    assert!(denied(p.evaluate("https://evilwikipedia.org/", MAIN)), "suffix must be a label");
+    assert!(denied(p.evaluate("https://wikipedia.org.evil.com/", MAIN)));
+    assert!(denied(p.evaluate("https://example.com/", MAIN)));
+}
+
+#[test]
+fn userinfo_trick_does_not_fool_host_check() {
+    let p = base();
+    assert!(denied(p.evaluate("https://wikipedia.org@evil.com/", MAIN)));
+}
+
+#[test]
+fn allow_mode_uses_blocklist() {
+    let p = Policy::from_json(r#"{"default_policy":"allow","blocked_domains":["bad.com"]}"#).unwrap();
+    assert_eq!(p.evaluate("https://anything.org/", MAIN), Verdict::Allow);
+    assert!(denied(p.evaluate("https://www.bad.com/", MAIN)));
+}
+
+#[test]
+fn schemes() {
+    let p = base();
+    for url in [
+        "file:///etc/passwd",
+        "chrome://settings",
+        "devtools://devtools/x",
+        "view-source:https://wikipedia.org",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "ftp://wikipedia.org/",
+        "safe://evil/",
+    ] {
+        assert!(denied(p.evaluate(url, MAIN)), "{url} must be denied");
+    }
+    assert_eq!(p.evaluate("about:blank", MAIN), Verdict::Allow);
+    assert_eq!(p.evaluate("data:text/html,hi", FrameKind::Sub), Verdict::Allow);
+    assert_eq!(p.evaluate("safe://blocked/?url=x", MAIN), Verdict::Allow);
+}
+
+// ---- YouTube ------------------------------------------------------------------
+
+#[test]
+fn youtube_routes() {
+    let r = |u: &str| route(&Url::parse(u).unwrap());
+    assert_eq!(r("https://www.youtube.com/"), YtRoute::Home);
+    assert_eq!(r("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1"), YtRoute::Watch("dQw4w9WgXcQ".into()));
+    assert_eq!(r("https://youtu.be/dQw4w9WgXcQ?t=3"), YtRoute::Watch("dQw4w9WgXcQ".into()));
+    assert_eq!(r("https://m.youtube.com/shorts/dQw4w9WgXcQ"), YtRoute::Short("dQw4w9WgXcQ".into()));
+    assert_eq!(r("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"), YtRoute::Embed("dQw4w9WgXcQ".into()));
+    assert_eq!(r("https://www.youtube.com/@Foo/videos"), YtRoute::Channel(ChannelRef::Handle("@foo".into())));
+    assert_eq!(r("https://www.youtube.com/results?search_query=x"), YtRoute::Search);
+    assert_eq!(r("https://www.youtube.com/watch?v=bad"), YtRoute::Other);
+    assert_eq!(r("https://www.youtube.com/watch"), YtRoute::Other);
+}
+
+#[test]
+fn youtube_restricted_mode() {
+    let p = base();
+    let v = |u: &str| p.evaluate(u, MAIN);
+    assert_eq!(v("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), Verdict::CheckVideo("dQw4w9WgXcQ".into()));
+    assert_eq!(v("https://youtu.be/dQw4w9WgXcQ"), Verdict::CheckVideo("dQw4w9WgXcQ".into()));
+    assert_eq!(p.evaluate("https://www.youtube.com/embed/dQw4w9WgXcQ", FrameKind::Sub), Verdict::CheckVideo("dQw4w9WgXcQ".into()));
+    assert_eq!(v("https://www.youtube.com/@goodchannel"), Verdict::Allow);
+    assert_eq!(v("https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx/videos"), Verdict::Allow);
+    assert!(denied(v("https://www.youtube.com/@otherchannel")));
+    assert!(denied(v("https://www.youtube.com/")));
+    assert!(denied(v("https://www.youtube.com/shorts/dQw4w9WgXcQ")));
+    assert!(denied(v("https://www.youtube.com/results?search_query=x")));
+    assert!(denied(v("https://www.youtube.com/playlist?list=PL1")));
+    assert!(denied(v("https://www.youtube.com/feed/trending")));
+    assert!(denied(v("https://www.youtube.com/c/legacy")));
+}
+
+#[test]
+fn youtube_redirect_evaluates_target_once() {
+    let p = base();
+    let ok = "https://www.youtube.com/redirect?q=https%3A%2F%2Fen.wikipedia.org%2F";
+    assert_eq!(p.evaluate(ok, MAIN), Verdict::Allow);
+    let bad = "https://www.youtube.com/redirect?q=https%3A%2F%2Fevil.com%2F";
+    assert!(denied(p.evaluate(bad, MAIN)));
+    let nested = "https://www.youtube.com/redirect?q=https%3A%2F%2Fwww.youtube.com%2Fredirect%3Fq%3Dhttps%3A%2F%2Fevil.com";
+    assert!(denied(p.evaluate(nested, MAIN)));
+}
+
+#[test]
+fn youtube_flags_allow_search_and_shorts() {
+    let p = Policy::from_json(
+        r#"{"youtube":{"allowed_channels":["@good"],"allow_search":true,"allow_shorts":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(p.evaluate("https://www.youtube.com/results?search_query=x", MAIN), Verdict::Allow);
+    assert_eq!(
+        p.evaluate("https://www.youtube.com/shorts/dQw4w9WgXcQ", MAIN),
+        Verdict::CheckVideo("dQw4w9WgXcQ".into())
+    );
+}
+
+#[test]
+fn youtube_unrestricted_follows_domain_rules() {
+    let off = Policy::from_json(r#"{"allowed_domains":["wikipedia.org"]}"#).unwrap();
+    assert!(denied(off.evaluate("https://www.youtube.com/watch?v=dQw4w9WgXcQ", MAIN)));
+    let open = Policy::from_json(r#"{"allowed_domains":["youtube.com"]}"#).unwrap();
+    assert_eq!(open.evaluate("https://www.youtube.com/watch?v=dQw4w9WgXcQ", MAIN), Verdict::Allow);
+    assert!(denied(open.evaluate("https://www.youtube.com/shorts/dQw4w9WgXcQ", MAIN)), "shorts flag still applies");
+}
+
+#[test]
+fn video_verdict_matches_id_or_handle() {
+    let p = base();
+    let by_id = ChannelInfo { id: Some("UCxxxxxxxxxxxxxxxxxxxxxx".into()), ..Default::default() };
+    let by_handle = ChannelInfo { handle: Some("@GoodChannel".into()), ..Default::default() };
+    let other = ChannelInfo { id: Some("UCyyyyyyyyyyyyyyyyyyyyyy".into()), handle: Some("@x".into()), title: Some("X".into()) };
+    assert_eq!(p.video_verdict(&by_id), Verdict::Allow);
+    assert_eq!(p.video_verdict(&by_handle), Verdict::Allow);
+    assert!(denied(p.video_verdict(&other)));
+    assert!(denied(p.video_verdict(&ChannelInfo::default())));
+}
+
+// ---- usage --------------------------------------------------------------------
+
+#[test]
+fn usage_accounting_and_day_rollover() {
+    let mut u = Usage::default();
+    u.add("2026-12-01", 30 * 60, Some("wikipedia.org"));
+    u.add("2026-12-01", 30 * 60, Some("wikipedia.org"));
+    assert_eq!(u.per_host["wikipedia.org"], 3600);
+    assert!(u.exhausted("2026-12-01", Some(60)));
+    assert_eq!(u.remaining("2026-12-02", Some(60)), Some(3600), "new day resets");
+    assert_eq!(u.remaining("2026-12-01", None), None);
+    u.add("2026-12-02", 10, None);
+    assert_eq!((u.date.as_str(), u.seconds), ("2026-12-02", 10));
+    assert!(u.per_host.is_empty());
+}

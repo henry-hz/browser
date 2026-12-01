@@ -1,0 +1,20 @@
+{
+  "default_policy": "deny",
+  "allowed_domains": [
+    "wikipedia.org",
+    "wikimedia.org",
+    "khanacademy.org"
+  ],
+  "blocked_domains": [],
+  "youtube": {
+    "allowed_channels": ["@khanacademy", "@crashcourse", "UC4a-Gbdw7vOaccHmFo40b9g"],
+    "allow_search": false,
+    "allow_shorts": false,
+    "allow_comments": false,
+    "allow_recommendations": false
+  },
+  "downloads": false,
+  "devtools": false,
+  "extensions": false,
+  "daily_limit_minutes": 120
+}

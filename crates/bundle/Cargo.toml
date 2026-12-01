@@ -1,0 +1,10 @@
+[package]
+name = "bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Dev tool: builds safe-browser and copies the CEF runtime next to it"
+
+[dependencies]
+cef = { workspace = true, features = ["build-util"] }

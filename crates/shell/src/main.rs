@@ -1,0 +1,82 @@
+//! Safe Browser: a Chromium (CEF) shell whose every navigation goes through the
+//! `policy` crate. The same executable also runs as CEF's helper processes.
+
+mod app;
+mod client;
+mod nav;
+mod pages;
+mod state;
+mod tasks;
+mod timer;
+mod toolbar;
+mod ui;
+
+use cef::*;
+use std::process::ExitCode;
+use std::sync::Mutex;
+
+// libcef must come before libc in the executable's DT_NEEDED list. Chromium
+// interposes close() and finds the real one with dlsym(RTLD_NEXT, "close"), which
+// only works if libc is loaded after libcef; otherwise CefInitialize aborts with
+// "close symbol missing". The binary crate's own link directives are emitted first.
+#[link(name = "cef")]
+unsafe extern "C" {}
+
+fn main() -> ExitCode {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    let args = args::Args::new();
+    let Some(cmd_line) = args.as_cmd_line() else {
+        eprintln!("failed to parse command line");
+        return ExitCode::FAILURE;
+    };
+    let is_browser = cmd_line.has_switch(Some(&CefString::from("type"))) != 1;
+
+    let mut app = app::SafeApp::new();
+
+    // Helper processes (renderer, GPU, …) run here and exit.
+    let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
+    if !is_browser {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
+
+    let (policy, policy_error) = state::load_policy();
+    if let Some(e) = &policy_error {
+        eprintln!("policy error, everything is blocked: {e}");
+    }
+    let data_dir = state::data_dir();
+    if let Err(e) = std::fs::create_dir_all(&data_dir) {
+        eprintln!("cannot create {}: {e}", data_dir.display());
+        return ExitCode::FAILURE;
+    }
+    let api_key = policy
+        .youtube
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("YOUTUBE_API_KEY").ok().filter(|k| !k.is_empty()));
+    state::init(state::Shared {
+        resolver: youtube::Resolver::new(api_key),
+        usage: Mutex::new(state::load_usage(&data_dir)),
+        policy,
+        policy_error,
+        data_dir: data_dir.clone(),
+    });
+
+    let cache = data_dir.join("profile");
+    let settings = Settings {
+        no_sandbox: 0,
+        root_cache_path: CefString::from(data_dir.to_string_lossy().as_ref()),
+        cache_path: CefString::from(cache.to_string_lossy().as_ref()),
+        persist_session_cookies: 1,
+        remote_debugging_port: 0,
+        log_severity: LogSeverity::WARNING,
+        ..Default::default()
+    };
+    if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut app), std::ptr::null_mut()) != 1 {
+        eprintln!("CEF failed to initialize");
+        return ExitCode::FAILURE;
+    }
+    run_message_loop();
+    shutdown();
+    ExitCode::SUCCESS
+}

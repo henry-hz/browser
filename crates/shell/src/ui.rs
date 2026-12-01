@@ -1,0 +1,431 @@
+//! Native window built with CEF Views: tab strip, toolbar, address bar, content.
+//!
+//! All functions here run on the CEF UI thread. The `UI` lock is only held while
+//! reading/updating our bookkeeping, never across CEF calls (which can re-enter).
+
+use crate::client::SafeClient;
+use crate::pages::{START_URL, TIMEUP_URL};
+use crate::{state, toolbar};
+use cef::*;
+use std::sync::Mutex;
+
+const APP_NAME: &str = "Safe Browser";
+const TAB_TITLE_CHARS: usize = 22;
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Back,
+    Forward,
+    Reload,
+    Home,
+    NewTab,
+    CloseTab,
+    FocusAddress,
+    Select(u32),
+    Open(String),
+}
+
+struct Tab {
+    id: u32,
+    view: BrowserView,
+    button: LabelButton,
+    browser: Option<Browser>,
+    title: String,
+    url: String,
+}
+
+struct Ui {
+    window: Option<Window>,
+    address: Option<Textfield>,
+    strip: Option<Panel>,
+    content: Option<Panel>,
+    tabs: Vec<Tab>,
+    /// Browsers reported by `on_browser_created` before their tab was registered.
+    early: Vec<(u32, Browser)>,
+    active: Option<u32>,
+    next_id: u32,
+    live_browsers: usize,
+    closing: bool,
+    remaining: Option<u64>,
+}
+
+static UI: Mutex<Ui> = Mutex::new(Ui {
+    window: None,
+    address: None,
+    strip: None,
+    content: None,
+    tabs: Vec::new(),
+    early: Vec::new(),
+    active: None,
+    next_id: 0,
+    live_browsers: 0,
+    closing: false,
+    remaining: None,
+});
+
+fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut guard = UI.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut guard)
+}
+
+fn s(text: &str) -> CefString {
+    CefString::from(text)
+}
+
+// ---- window -------------------------------------------------------------------
+
+pub fn create_window() {
+    let mut delegate = MainWindow::new();
+    window_create_top_level(Some(&mut delegate));
+}
+
+wrap_window_delegate! {
+    struct MainWindow {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 1200, height: 800 }
+        }
+    }
+
+    impl PanelDelegate {}
+
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else { return };
+            build(window.clone());
+            window.show();
+            let first = if state::get().time_up() { TIMEUP_URL } else { START_URL };
+            open_tab(first);
+            // Debug builds only: open an extra tab for manual/scripted testing.
+            // The URL still goes through the policy like any other navigation.
+            #[cfg(debug_assertions)]
+            if let Ok(url) = std::env::var("SAFE_BROWSER_DEV_URL") {
+                open_tab(&url);
+            }
+        }
+
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            let quit = with(|ui| {
+                ui.window = None;
+                ui.closing = true;
+                ui.live_browsers == 0
+            });
+            if quit {
+                quit_message_loop();
+            }
+        }
+
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            let hosts: Vec<BrowserHost> = with(|ui| {
+                ui.closing = true;
+                ui.tabs.iter().filter_map(|t| t.browser.as_ref()?.host()).collect()
+            });
+            // Every browser must agree; those that don't will re-trigger the close.
+            hosts.iter().fold(1, |all, h| all & h.try_close_browser())
+        }
+
+        fn window_runtime_style(&self) -> RuntimeStyle {
+            RuntimeStyle::ALLOY
+        }
+    }
+}
+
+fn build(window: Window) {
+    let vbox = BoxLayoutSettings { horizontal: 0, ..Default::default() };
+    let root = window.set_to_box_layout(Some(&vbox));
+    let (Some(strip), Some((toolbar, address)), Some(content)) =
+        (panel_create(None), toolbar::build(), panel_create(None))
+    else {
+        return;
+    };
+    strip.set_to_box_layout(Some(&toolbar::hbox(2)));
+    content.set_to_fill_layout();
+
+    let mut content_view = View::from(&content);
+    window.add_child_view(Some(&mut View::from(&strip)));
+    window.add_child_view(Some(&mut View::from(&toolbar)));
+    window.add_child_view(Some(&mut content_view));
+    if let Some(root) = root {
+        root.set_flex_for_view(Some(&mut content_view), 1);
+    }
+    window.set_title(Some(&s(APP_NAME)));
+
+    with(|ui| {
+        ui.window = Some(window);
+        ui.address = address;
+        ui.strip = Some(strip);
+        ui.content = Some(content);
+    });
+}
+
+// ---- tabs ---------------------------------------------------------------------
+
+wrap_browser_view_delegate! {
+    struct TabView {
+        tab_id: u32,
+    }
+
+    impl ViewDelegate {}
+
+    impl BrowserViewDelegate {
+        fn on_browser_created(&self, _view: Option<&mut BrowserView>, browser: Option<&mut Browser>) {
+            let Some(browser) = browser.cloned() else { return };
+            with(|ui| match ui.tabs.iter_mut().find(|t| t.id == self.tab_id) {
+                Some(tab) => tab.browser = Some(browser),
+                None => ui.early.push((self.tab_id, browser)),
+            });
+        }
+
+        fn on_popup_browser_view_created(
+            &self,
+            _view: Option<&mut BrowserView>,
+            _popup: Option<&mut BrowserView>,
+            _is_devtools: i32,
+        ) -> i32 {
+            // Popups are cancelled in `on_before_popup` and reopened as tabs.
+            0
+        }
+
+        fn browser_runtime_style(&self) -> RuntimeStyle {
+            RuntimeStyle::ALLOY
+        }
+    }
+}
+
+pub fn open_tab(url: &str) {
+    let Some((strip, content, id)) = with(|ui| {
+        ui.next_id += 1;
+        Some((ui.strip.clone()?, ui.content.clone()?, ui.next_id))
+    }) else {
+        return;
+    };
+    let mut client = SafeClient::new();
+    let mut delegate = TabView::new(id);
+    let Some(view) = browser_view_create(
+        Some(&mut client),
+        Some(&s(url)),
+        Some(&BrowserSettings::default()),
+        None,
+        None,
+        Some(&mut delegate),
+    ) else {
+        return;
+    };
+    let Some(button) = toolbar::button("New tab", Action::Select(id)) else { return };
+    strip.add_child_view(Some(&mut View::from(&button)));
+    content.add_child_view(Some(&mut View::from(&view)));
+
+    with(|ui| {
+        let early = ui.early.iter().position(|(t, _)| *t == id).map(|i| ui.early.remove(i).1);
+        ui.tabs.push(Tab { id, view, button, browser: early, title: "New tab".into(), url: url.into() });
+    });
+    activate(id);
+}
+
+fn activate(id: u32) {
+    let Some((tabs, address, window, url)) = with(|ui| {
+        let url = ui.tabs.iter().find(|t| t.id == id)?.url.clone();
+        ui.active = Some(id);
+        let tabs: Vec<_> = ui.tabs.iter().map(|t| (t.id, t.view.clone(), t.button.clone())).collect();
+        Some((tabs, ui.address.clone(), ui.window.clone(), url))
+    }) else {
+        return;
+    };
+    for (tab_id, view, button) in &tabs {
+        let on = *tab_id == id;
+        view.set_visible(on as i32);
+        button.set_font_list(Some(&s(if on { "Sans, Bold 13px" } else { "Sans, 13px" })));
+        if on {
+            view.request_focus();
+        }
+    }
+    if let Some(a) = address {
+        a.set_text(Some(&s(&url)));
+    }
+    if let Some(w) = window {
+        w.layout();
+    }
+    refresh_title();
+}
+
+fn close_tab(id: u32) {
+    let only_tab = with(|ui| ui.tabs.len() <= 1);
+    if only_tab {
+        // Never leave the window empty; swap in a fresh start page instead.
+        open_tab(START_URL);
+    }
+    let Some((tab, next, strip, content)) = with(|ui| {
+        let idx = ui.tabs.iter().position(|t| t.id == id)?;
+        let tab = ui.tabs.remove(idx);
+        let next = ui.tabs.get(idx.min(ui.tabs.len().saturating_sub(1))).map(|t| t.id);
+        Some((tab, next, ui.strip.clone()?, ui.content.clone()?))
+    }) else {
+        return;
+    };
+    if let Some(host) = tab.browser.as_ref().and_then(|b| b.host()) {
+        host.close_browser(1);
+    }
+    strip.remove_child_view(Some(&mut View::from(&tab.button)));
+    content.remove_child_view(Some(&mut View::from(&tab.view)));
+    if let Some(next) = next {
+        activate(next);
+    }
+}
+
+fn active_browser() -> Option<Browser> {
+    with(|ui| {
+        let id = ui.active?;
+        ui.tabs.iter().find(|t| t.id == id)?.browser.clone()
+    })
+}
+
+pub fn navigate_active(url: &str) {
+    if let Some(frame) = active_browser().and_then(|b| b.main_frame()) {
+        frame.load_url(Some(&s(url)));
+    }
+}
+
+pub fn run(action: Action) {
+    let browser = active_browser();
+    match action {
+        Action::Back => browser.iter().for_each(|b| b.go_back()),
+        Action::Forward => browser.iter().for_each(|b| b.go_forward()),
+        Action::Reload => browser.iter().for_each(|b| b.reload()),
+        Action::Home => navigate_active(START_URL),
+        Action::NewTab => open_tab(START_URL),
+        Action::CloseTab => {
+            if let Some(id) = with(|ui| ui.active) {
+                close_tab(id);
+            }
+        }
+        Action::FocusAddress => {
+            if let Some(a) = with(|ui| ui.address.clone()) {
+                a.request_focus();
+                a.select_all(0);
+            }
+        }
+        Action::Select(id) => activate(id),
+        Action::Open(url) => open_tab(&url),
+    }
+}
+
+// ---- events from the browser client --------------------------------------------
+
+pub fn browser_by_id(id: i32) -> Option<Browser> {
+    with(|ui| {
+        ui.tabs
+            .iter()
+            .filter_map(|t| t.browser.clone())
+            .find(|b| b.identifier() == id)
+    })
+}
+
+fn tab_index(ui: &Ui, browser: &Browser) -> Option<usize> {
+    let id = browser.identifier();
+    ui.tabs.iter().position(|t| t.browser.as_ref().is_some_and(|b| b.identifier() == id))
+}
+
+pub fn browser_created() {
+    with(|ui| ui.live_browsers += 1);
+}
+
+pub fn browser_closed(browser: &Browser) {
+    let quit = with(|ui| {
+        if let Some(i) = tab_index(ui, browser) {
+            ui.tabs.remove(i);
+        }
+        ui.live_browsers = ui.live_browsers.saturating_sub(1);
+        ui.closing && ui.live_browsers == 0
+    });
+    if quit {
+        quit_message_loop();
+    }
+}
+
+pub fn title_changed(browser: &Browser, title: &str) {
+    let Some(button) = with(|ui| {
+        let i = tab_index(ui, browser)?;
+        ui.tabs[i].title = title.to_string();
+        Some(ui.tabs[i].button.clone())
+    }) else {
+        return;
+    };
+    let mut short: String = title.chars().take(TAB_TITLE_CHARS).collect();
+    if title.chars().count() > TAB_TITLE_CHARS {
+        short.push('…');
+    }
+    button.set_text(Some(&s(&short)));
+    if let Some(strip) = with(|ui| ui.strip.clone()) {
+        strip.layout();
+    }
+    refresh_title();
+}
+
+pub fn address_changed(browser: &Browser, url: &str) {
+    let address = with(|ui| {
+        let i = tab_index(ui, browser)?;
+        ui.tabs[i].url = url.to_string();
+        (ui.active == Some(ui.tabs[i].id)).then(|| ui.address.clone()).flatten()
+    });
+    if let Some(a) = address
+        && a.has_focus() == 0
+    {
+        a.set_text(Some(&s(url)));
+    }
+}
+
+// ---- screen time --------------------------------------------------------------
+
+/// Host of the active tab, if the window is focused (only then does time count).
+pub fn active_host() -> Option<Option<String>> {
+    let (window, url) = with(|ui| {
+        let url = ui.active.and_then(|id| ui.tabs.iter().find(|t| t.id == id)).map(|t| t.url.clone());
+        (ui.window.clone(), url)
+    });
+    if window?.is_active() == 0 {
+        return None;
+    }
+    let host = url
+        .and_then(|u| url::Url::parse(&u).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()));
+    Some(host)
+}
+
+pub fn set_remaining(remaining: Option<u64>) {
+    with(|ui| ui.remaining = remaining);
+    refresh_title();
+}
+
+pub fn show_time_up() {
+    let browsers: Vec<Browser> = with(|ui| {
+        ui.tabs
+            .iter()
+            .filter(|t| !t.url.starts_with(TIMEUP_URL))
+            .filter_map(|t| t.browser.clone())
+            .collect()
+    });
+    for b in browsers {
+        if let Some(f) = b.main_frame() {
+            f.load_url(Some(&s(TIMEUP_URL)));
+        }
+    }
+}
+
+fn refresh_title() {
+    let Some((window, title)) = with(|ui| {
+        let tab = ui.active.and_then(|id| ui.tabs.iter().find(|t| t.id == id));
+        let mut title = match tab {
+            Some(t) if !t.title.is_empty() => format!("{} — {APP_NAME}", t.title),
+            _ => APP_NAME.to_string(),
+        };
+        if let Some(secs) = ui.remaining {
+            title += &format!(" · {} min left", secs.div_ceil(60));
+        }
+        Some((ui.window.clone()?, title))
+    }) else {
+        return;
+    };
+    window.set_title(Some(&s(&title)));
+}
