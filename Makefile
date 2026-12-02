@@ -21,6 +21,11 @@ LOCK_FILE ?= config/lockdown.yaml
 # How root commands run on this machine (pkexec shows a password window instead).
 SUDO     ?= sudo
 LOCKDOWN  = /usr/bin/python3 -I $(CURDIR)/tools/lockdown.py
+# `make dns-lock`: the NextDNS profile every lookup goes to; the accounts that
+# cannot change DNS or take the machine offline (`make tailscale-lock`).
+NEXTDNS_PROFILE ?= 73984a
+LOCKED_USERS    ?= yossi
+NETLOCK_ENV = env NEXTDNS_PROFILE=$(NEXTDNS_PROFILE) LOCKED_USERS='$(LOCKED_USERS)'
 
 # The admin tool: on Yossi's machine over SSH when HOST is set, otherwise on the
 # development settings here.
@@ -146,8 +151,25 @@ LOCK IT DOWN ON HIS MACHINE
   make lock-clean                       unblock everything and remove the lockdown
 
   It also makes Safe Browser his default browser (default_browser in the file).
-  Not covered: a program he downloads into his own folder. Keep NextDNS (or
-  similar) on the network as a second layer.
+  Not covered: a program he downloads into his own folder; `make dns-lock`
+  below adds NextDNS as a second layer.
+
+  DNS and remote access (for $(LOCKED_USERS); safe to run again; HOST=… works too):
+  make dns-lock                         every lookup on the machine goes to NextDNS
+                                        ($(NEXTDNS_PROFILE)) over TLS; on any network
+                                        he can't change it or go around it (firewall)
+  make dns-status                       check it, with a live NextDNS test
+  make dns-unlock                       undo it
+  make tailscale-lock                   Tailscale always on, with Tailscale SSH: from
+                                        your devices `tailscale ssh you@<machine>`;
+                                        he can't turn networking, Wi-Fi or Tailscale
+                                        off, or switch networks; it never sleeps
+  make tailscale-status                 check it
+  make tailscale-unlock                 undo it (Tailscale keeps running)
+  Once, by hand: NextDNS dashboard → "Block Bypass Methods" on, dns.nextdns.io
+  on the Denylist, tailscale.com and tailscale.io on the Allowlist; Tailscale
+  admin console → this machine → "Disable key expiry".
+  The scripts are bin/nextdns-lock and bin/tailscale-lock (each explains itself).
   - Where things are:
       /etc/safe-browser/            settings and YouTube key (root only: he can't change them)
       ~/.local/share/safe-browser/  everything the browser writes, in his account:
@@ -166,7 +188,8 @@ export HELP
 
 .PHONY: help run build test check admin dist install uninstall deploy remote clean \
 	status show edit log log-html allow block remove-site channel-add channel-own channel-remove channel-ids \
-	addtime limit apikey site-check hours lock lock-status lock-add lock-remove lock-edit lock-clean
+	addtime limit apikey site-check hours lock lock-status lock-add lock-remove lock-edit lock-clean \
+	dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock
 
 help:
 	@echo "$$HELP"
@@ -293,6 +316,23 @@ lock-status:
 
 lock-clean:
 	ssh -t $(HOST) sudo /usr/local/sbin/safe-browser-lockdown clean
+endif
+
+# ---- DNS through NextDNS, and Tailscale always on (bin/nextdns-lock, bin/tailscale-lock)
+
+# dns-* runs bin/nextdns-lock, tailscale-* bin/tailscale-lock; lock = install,
+# unlock = remove. Over SSH the script is copied into your home there first.
+netlock_script = $(if $(filter dns-%,$(1)),nextdns-lock,tailscale-lock)
+netlock_cmd    = $(patsubst lock,install,$(patsubst unlock,remove,$(lastword $(subst -, ,$(1)))))
+netlock_sudo   = $(if $(filter %-status,$(1)),,$(2))
+
+dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock:
+ifeq ($(strip $(HOST)),)
+	$(call netlock_sudo,$@,$(SUDO)) $(NETLOCK_ENV) $(CURDIR)/bin/$(call netlock_script,$@) $(call netlock_cmd,$@)
+else
+	ssh $(HOST) 'mkdir -p $(REMOTE_DIR)-lockdown'
+	scp -q bin/$(call netlock_script,$@) $(HOST):$(REMOTE_DIR)-lockdown/
+	ssh -t $(HOST) "$(call netlock_sudo,$@,sudo) $(NETLOCK_ENV) /bin/bash $(REMOTE_DIR)-lockdown/$(call netlock_script,$@) $(call netlock_cmd,$@)"
 endif
 
 lock-add lock-remove:

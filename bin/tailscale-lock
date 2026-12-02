@@ -1,0 +1,213 @@
+#!/bin/bash
+# tailscale-lock — keep this machine reachable over Tailscale, so an admin can
+# always log in remotely, and the locked users (not admins) cannot cut it off.
+#
+#   sudo bin/tailscale-lock install    apply (safe to run again)
+#   bin/tailscale-lock status          what is in place (more with sudo)
+#   sudo bin/tailscale-lock remove     undo everything (Tailscale keeps running)
+#
+# Settings (environment, or edit the default below):  LOCKED_USERS="yossi"
+#
+# What it does, all root-owned:
+#  1. tailscaled starts at boot and is restarted whenever it stops (Restart=always,
+#     no start limit). Only root can stop it; with no Tailscale "operator", only
+#     root can run tailscale down/logout/set.
+#  2. Tailscale SSH on: from your own devices, `tailscale ssh henry@<this machine>`.
+#     Who may log in is decided by the tailnet policy (default: your own devices).
+#  3. The locked users cannot turn networking or Wi-Fi off, disconnect, switch or
+#     add networks (polkit), nor use airplane mode: /dev/rfkill is no longer given
+#     to the logged-in user (udev). Networks reconnect on their own as before.
+#  4. The machine never sleeps (sleep targets masked), so it stays online.
+#
+# Do this once in the Tailscale admin console (login.tailscale.com → Machines →
+# this machine → ⋯): "Disable key expiry". Otherwise it drops off the tailnet when
+# the key expires until someone logs in again.
+# With NextDNS "Block Bypass Methods" on, add tailscale.com and tailscale.io to the
+# NextDNS Allowlist so Tailscale itself is never blocked.
+#
+# Not covered: the power button, the power cable and the router.
+set -euo pipefail
+
+LOCKED_USERS="${LOCKED_USERS:-yossi}"
+
+TS_DROPIN=/etc/systemd/system/tailscaled.service.d/99-tailscale-lock.conf
+POLKIT_RULE=/etc/polkit-1/rules.d/00-tailscale-lock.rules
+UDEV_RULE=/etc/udev/rules.d/71-tailscale-lock-rfkill.rules
+SLEEP_TARGETS="sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
+
+die() { echo "tailscale-lock: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"; }
+
+check_settings() {
+  local u
+  for u in $LOCKED_USERS; do
+    id -u "$u" >/dev/null 2>&1 || die "user $u does not exist"
+    [[ $(id -u "$u") -ne 0 ]] || die "never lock root"
+  done
+}
+
+# ---- the files -------------------------------------------------------------------
+
+ts_dropin() {
+  cat <<'EOF'
+# tailscale-lock: tailscaled always comes back, however it stopped.
+# Written by bin/tailscale-lock.
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=5
+EOF
+}
+
+polkit_rule() {
+  local list="" u
+  for u in $LOCKED_USERS; do list+="${list:+, }\"$u\""; done
+  cat <<EOF
+// tailscale-lock: these users cannot take this machine off the network.
+// Written by bin/tailscale-lock. Runs before the other rules (00-).
+polkit.addRule(function(action, subject) {
+    var locked = [ $list ];
+    if (locked.indexOf(subject.user) < 0) return polkit.Result.NOT_HANDLED;
+    var id = action.id;
+    var nm = "org.freedesktop.NetworkManager.";
+    if (id == nm + "network-control" ||                // connect, disconnect, switch
+        id.indexOf(nm + "enable-disable-") == 0 ||     // networking, Wi-Fi, mobile off
+        id == nm + "sleep-wake" ||
+        id.indexOf(nm + "settings.modify.") == 0 ||    // add or edit any network
+        id.indexOf(nm + "wifi.share.") == 0 ||
+        id.indexOf("org.freedesktop.login1.suspend") == 0 ||
+        id.indexOf("org.freedesktop.login1.hibernate") == 0) {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+EOF
+}
+
+udev_rule() {
+  cat <<'EOF'
+# tailscale-lock: the logged-in user no longer gets /dev/rfkill, so airplane mode
+# cannot be turned on from the desktop or with `rfkill`. Root still can.
+# Written by bin/tailscale-lock. Runs after 70-uaccess.rules, before 73-seat-late.
+KERNEL=="rfkill", SUBSYSTEM=="misc", TAG-="uaccess"
+EOF
+}
+
+put() {  # put FILE MODE < content — write only when different; true when it changed
+  local f=$1 mode=$2 tmp
+  install -d -m 755 "$(dirname "$f")"
+  tmp=$(mktemp "$f.XXXXXX")
+  cat > "$tmp"
+  if [[ -f $f ]] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 1; fi
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$f"
+  echo "  wrote $f"
+}
+
+ts_pref() {  # ts_pref KEY — one value from `tailscale debug prefs`
+  tailscale debug prefs 2>/dev/null | sed -n "s/^\s*\"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}$/\1/p" | head -1
+}
+
+# ---- commands ----------------------------------------------------------------------
+
+install_lock() {
+  need_root install
+  check_settings
+  command -v tailscale >/dev/null || die "Tailscale is not installed"
+  echo "Keeping Tailscale on (locked users: ${LOCKED_USERS:-none})"
+
+  ts_dropin | put "$TS_DROPIN" 644 || true
+  systemctl daemon-reload
+  systemctl enable -q tailscaled
+  systemctl is-active -q tailscaled || systemctl start tailscaled
+
+  if [[ $(ts_pref LoggedOut) == true ]]; then
+    echo "  warning: Tailscale is logged out. Log in once with: sudo tailscale up --ssh" >&2
+  fi
+  # No operator: only root can change Tailscale. SSH on.
+  tailscale set --operator= --ssh=true --shields-up=false
+  echo "  Tailscale SSH on, no operator"
+
+  [[ -d /etc/polkit-1/rules.d ]] && { polkit_rule | put "$POLKIT_RULE" 644 || true; }
+
+  if udev_rule | put "$UDEV_RULE" 644; then
+    udevadm control --reload
+    udevadm trigger --action=change --subsystem-match=misc --sysname-match=rfkill
+    udevadm settle || true
+  fi
+  [[ -e /dev/rfkill ]] && setfacl -b /dev/rfkill   # drop ACLs already handed out
+
+  # shellcheck disable=SC2086
+  systemctl mask -q $SLEEP_TARGETS
+  echo "Done."
+  echo
+  status
+}
+
+remove_lock() {
+  need_root remove
+  rm -f "$TS_DROPIN" "$POLKIT_RULE" "$UDEV_RULE"
+  rmdir /etc/systemd/system/tailscaled.service.d 2>/dev/null || true
+  systemctl daemon-reload
+  # shellcheck disable=SC2086
+  systemctl unmask -q $SLEEP_TARGETS
+  udevadm control --reload
+  udevadm trigger --action=change --subsystem-match=misc --sysname-match=rfkill
+  tailscale set --ssh=false --accept-risk=lose-ssh 2>/dev/null || true
+  echo "tailscale-lock removed: Tailscale still runs; SSH over Tailscale is off."
+  echo "(The logged-in user gets /dev/rfkill back at the next login.)"
+}
+
+ok()  { printf '  \e[32mok\e[0m    %s\n' "$*"; }
+bad() { printf '  \e[31mNO\e[0m    %s\n' "$*"; }
+skip(){ printf '  --    %s\n' "$*"; }
+
+status() {
+  echo "tailscale-lock status (locked users: ${LOCKED_USERS:-none})"
+  systemctl is-enabled -q tailscaled 2>/dev/null && systemctl is-active -q tailscaled \
+    && ok "tailscaled running and starts at boot" || bad "tailscaled not running or not enabled"
+  [[ $(systemctl show -p Restart --value tailscaled) == always ]] \
+    && ok "tailscaled restarts whenever it stops" || bad "tailscaled does not restart always ($TS_DROPIN)"
+  local js self
+  js=$(tailscale status --json 2>/dev/null || true)
+  self=$(python3 -I -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print("? ? ? ?"); sys.exit()
+s=d.get("Self") or {}
+ips=s.get("TailscaleIPs") or ["?"]
+print(d.get("BackendState","?"), s.get("Online"), ips[0], s.get("KeyExpiry") or "never", (s.get("DNSName") or "?").rstrip("."))' <<<"$js")
+  local state online ip expiry name
+  read -r state online ip expiry name <<<"$self"
+  [[ $state == Running ]] && ok "Tailscale connected: $name ($ip)" || bad "Tailscale state: $state"
+  [[ $expiry == never ]] && ok "key expiry disabled" \
+    || bad "key expires $expiry: disable key expiry for this machine in the admin console"
+  [[ $(ts_pref RunSSH) == true ]] && ok "Tailscale SSH on: tailscale ssh ${SUDO_USER:-$(id -nu "${PKEXEC_UID:-$EUID}")}@${name%%.*}" || bad "Tailscale SSH off"
+  [[ -z $(ts_pref OperatorUser) ]] && ok "no Tailscale operator: only root can change or stop it" \
+    || bad "operator $(ts_pref OperatorUser) can run tailscale down"
+  local masked=1 t
+  for t in $SLEEP_TARGETS; do [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] || masked=0; done
+  ((masked)) && ok "the machine never sleeps" || bad "sleep is possible (targets not masked)"
+  if [[ -e /dev/rfkill ]]; then
+    getfacl -cp /dev/rfkill 2>/dev/null | grep -q '^user:[^:]' \
+      && bad "a user can use airplane mode: $(getfacl -cp /dev/rfkill | grep '^user:[^:]' | tr '\n' ' ')" \
+      || ok "no user can use airplane mode (/dev/rfkill)"
+  fi
+  [[ -f $UDEV_RULE ]] && ok "airplane mode stays off for next logins ($UDEV_RULE)" || bad "udev rule missing ($UDEV_RULE)"
+  if [[ $EUID -eq 0 ]]; then
+    [[ -f $POLKIT_RULE ]] && ok "locked users cannot turn networking off or switch networks" || bad "polkit rule missing ($POLKIT_RULE)"
+  else
+    skip "polkit rule: run with sudo to check"
+  fi
+  local a; a=$(getent ahostsv4 controlplane.tailscale.com 2>/dev/null | awk 'NR==1{print $1}' || true)
+  [[ -n $a && $a != 0.0.0.0 ]] && ok "controlplane.tailscale.com resolves (not blocked by NextDNS)" \
+    || bad "controlplane.tailscale.com does not resolve (${a:-no answer}): allowlist tailscale.com in NextDNS"
+}
+
+case "${1:-help}" in
+  install) install_lock ;;
+  remove)  remove_lock ;;
+  status)  status ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; [[ ${1:-help} == help ]] ;;
+esac
