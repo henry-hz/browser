@@ -268,3 +268,76 @@ fn channel_ids_resolve_handle_pages_and_labels_grant_nothing() {
     // Labels must be keyed by real channel IDs.
     assert!(Policy::from_json(r#"{"youtube": {"channel_labels": {"@ted": "x"}}}"#).is_err());
 }
+
+// ---- categories (sites open during set hours) -----------------------------------
+
+fn hours_policy() -> Policy {
+    Policy::from_json(
+        r#"{
+            "allowed_domains": ["gmail.com"],
+            "categories": {
+                "educational": { "hours": "07:00-22:00", "sites": ["khanacademy.org"] },
+                "entertainment": { "hours": "14:00-22:00", "sites": ["www.Fun.com", "bad.example.org"] },
+                "night": { "hours": "20:00-02:00", "sites": ["owl.org"] }
+            },
+            "blocked_domains": ["bad.example.org"]
+        }"#,
+    )
+    .expect("valid policy")
+}
+
+const fn at(h: u16, m: u16) -> u16 {
+    h * 60 + m
+}
+
+#[test]
+fn categories_open_only_during_their_hours() {
+    let p = hours_policy();
+    let v = |url: &str, now: u16| p.evaluate_at(url, MAIN, now);
+    assert_eq!(v("https://khanacademy.org/math", at(7, 0)), Verdict::Allow, "start is included");
+    assert!(denied(v("https://khanacademy.org/", at(6, 59))));
+    assert!(denied(v("https://khanacademy.org/", at(22, 0))), "end is not included");
+    assert_eq!(v("https://www.fun.com/", at(14, 30)), Verdict::Allow);
+    assert!(denied(v("https://www.fun.com/", at(13, 59))));
+    assert_eq!(v("https://gmail.com/", at(3, 0)), Verdict::Allow, "allowed_domains are always open");
+    assert!(denied(v("https://bad.example.org/", at(15, 0))), "blocked wins over a category");
+    // Past midnight.
+    assert_eq!(v("https://owl.org/", at(23, 0)), Verdict::Allow);
+    assert_eq!(v("https://owl.org/", at(1, 59)), Verdict::Allow);
+    assert!(denied(v("https://owl.org/", at(2, 0))));
+    assert!(denied(v("https://owl.org/", at(12, 0))));
+}
+
+#[test]
+fn closed_category_says_when_it_opens() {
+    let Verdict::Deny(reason) = hours_policy().evaluate_at("https://www.fun.com/", MAIN, at(9, 0)) else {
+        panic!("must be closed at 9:00")
+    };
+    assert!(reason.contains("entertainment") && reason.contains("14:00"), "{reason}");
+}
+
+#[test]
+fn category_hours_win_over_allow_everything() {
+    let p = Policy::from_json(
+        r#"{"default_policy": "allow",
+            "categories": {"entertainment": {"hours": "14:00-22:00", "sites": ["fun.com"]}}}"#,
+    )
+    .unwrap();
+    assert!(denied(p.evaluate_at("https://fun.com/", MAIN, at(10, 0))));
+    assert_eq!(p.evaluate_at("https://other.org/", MAIN, at(10, 0)), Verdict::Allow);
+    assert_eq!(p.open_categories(at(10, 0)), Vec::<&str>::new());
+    assert_eq!(p.open_categories(at(15, 0)), vec!["entertainment"]);
+}
+
+#[test]
+fn rejects_bad_categories() {
+    let cat = |c: &str| Policy::from_json(&format!(r#"{{"categories": {c}}}"#));
+    assert!(cat(r#"{"fun": {"hours": "14-22", "sites": []}}"#).is_err());
+    assert!(cat(r#"{"fun": {"hours": "14:00-14:00"}}"#).is_err());
+    assert!(cat(r#"{"fun": {"hours": "25:00-26:00"}}"#).is_err());
+    assert!(cat(r#"{"Fun Stuff": {"hours": "14:00-22:00"}}"#).is_err());
+    assert!(cat(r#"{"fun": {"hours": "14:00-22:00", "sites": ["a.org"], "extra": 1}}"#).is_err());
+    assert!(cat(r#"{"a": {"hours": "07:00-22:00", "sites": ["x.org"]}, "b": {"hours": "14:00-22:00", "sites": ["x.org"]}}"#).is_err());
+    assert!(Policy::from_json(r#"{"allowed_domains": ["x.org"], "categories": {"a": {"hours": "07:00-24:00", "sites": ["x.org"]}}}"#).is_err());
+    assert!(cat(r#"{"all-day": {"hours": "00:00-24:00", "sites": ["x.org"]}}"#).is_ok());
+}

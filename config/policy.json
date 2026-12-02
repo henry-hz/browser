@@ -1,17 +1,38 @@
 {
   "default_policy": "deny",
   "allowed_domains": [
-    "khanacademy.org",
-    "grokipedia.com",
-    "brilliant.org",
     "mail.google.com",
-    "gmail.com",
-    "kolel.org"
+    "gmail.com"
   ],
   "blocked_domains": [],
+  "categories": {
+    "educational": {
+      "hours": "07:00-22:00",
+      "sites": [
+        "khanacademy.org",
+        "grokipedia.com",
+        "brilliant.org",
+        "kolel.org",
+        "ramhal.app",
+        "synloop.app",
+        "finviz.com",
+        "hidabroot.org"
+      ]
+    },
+    "entertainment": {
+      "hours": "14:00-22:00",
+      "sites": [
+        "bhol.co.il"
+      ]
+    }
+  },
   "youtube": {
-    "allowed_channels": ["@khanacademy"],
-    "managed_channels": ["@yossimtbbike"],
+    "allowed_channels": [
+      "@khanacademy"
+    ],
+    "managed_channels": [
+      "@yossimtbbike"
+    ],
     "allow_search": false,
     "allow_shorts": false,
     "allow_comments": false,

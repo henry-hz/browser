@@ -84,6 +84,11 @@ pub fn status(policy_path: &Path, usage_path: Option<&Path>) -> Res<()> {
         }
     };
     show("Websites", &policy.allowed_domains);
+    let now = policy::now_minute();
+    for (name, cat) in &policy.categories {
+        let state = if cat.open_at(now) { "open now" } else { "closed now" };
+        println!("{:<10} {} ({state}): {}", name, cat.hours_label(), cat.sites.join(", "));
+    }
     show("Blocked", &policy.blocked_domains);
     let yt = &policy.youtube;
     let named = |list: &[String]| -> Vec<String> {

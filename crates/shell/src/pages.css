@@ -124,6 +124,11 @@ h2::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg
   color: var(--space); background: var(--lime); font: 700 9px var(--display); letter-spacing: .15em;
 }
 
+.card.closed { opacity: .45; filter: grayscale(.7); cursor: default; }
+.card.closed:hover { transform: none; border-color: var(--line); box-shadow: none; }
+.card.closed:hover::before { transform: translateX(-120%); }
+.card.closed .tag { background: var(--amber); }
+
 /* ---- blocked / time's up ---- */
 .alert { margin: 6vh auto 0; max-width: 640px; text-align: center; animation: rise .6s ease-out; }
 .alert h1 { background: linear-gradient(90deg, var(--magenta), var(--red)); -webkit-background-clip: text; background-clip: text; }

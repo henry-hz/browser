@@ -12,3 +12,5 @@ url = { workspace = true }
 # Site files (config/sites/*.yaml). serde_norway is the maintained fork of serde_yaml.
 serde_norway = "0.9"
 regex = "1"
+# Local time for the category hours.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

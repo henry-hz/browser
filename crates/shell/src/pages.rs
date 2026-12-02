@@ -146,8 +146,10 @@ fn site_name(domain: &str) -> String {
     if !known.is_empty() {
         return known.to_string();
     }
+    // The name before the suffix: kolel.org → kolel, bhol.co.il → bhol.
     let labels: Vec<&str> = domain.split('.').collect();
-    let main = labels.get(labels.len().saturating_sub(2)).copied().unwrap_or(domain);
+    let generic = ["co", "com", "org", "net", "ac", "gov", "edu", "www"];
+    let main = labels[..labels.len().saturating_sub(1)].iter().rev().find(|l| !generic.contains(l)).copied().unwrap_or(domain);
     let mut c = main.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
@@ -165,7 +167,9 @@ struct Card {
     name: String,
     detail: String,
     icon: String,
-    tag: Option<&'static str>,
+    tag: Option<String>,
+    /// Outside its category's hours: shown dimmed, not a link.
+    closed: bool,
 }
 
 fn site_card(domain: &str) -> Card {
@@ -181,6 +185,7 @@ fn site_card(domain: &str) -> Card {
         detail: domain.to_string(),
         name,
         tag: None,
+        closed: false,
     }
 }
 
@@ -192,18 +197,23 @@ fn channel_card(channel: &str, label: &str, detail: &str, tag: Option<&'static s
         name: label.to_string(),
         detail: detail.to_string(),
         icon: PLAY_ICON.to_string(),
-        tag,
+        tag: tag.map(String::from),
+        closed: false,
     }
 }
 
 fn grid(cards: &[Card]) -> String {
     let mut html = String::from("<div class=grid>");
     for (i, c) in cards.iter().enumerate() {
-        let tag = c.tag.map(|t| format!("<span class=tag>{t}</span>")).unwrap_or_default();
+        let tag = c.tag.as_deref().map(|t| format!("<span class=tag>{}</span>", esc(t))).unwrap_or_default();
+        let (open, close) = if c.closed {
+            ("<div class=\"card closed\"".to_string(), "</div>")
+        } else {
+            (format!("<a class=card href=\"{}\"", esc(&c.href)), "</a>")
+        };
         html += &format!(
-            "<a class=card href=\"{}\" style=\"--h:{};animation-delay:{}ms\">{tag}<span class=icon>{}</span>\
-             <span class=meta><b>{}</b><small>{}</small></span><span class=go>➜</span></a>",
-            esc(&c.href),
+            "{open} style=\"--h:{};animation-delay:{}ms\">{tag}<span class=icon>{}</span>\
+             <span class=meta><b>{}</b><small>{}</small></span><span class=go>➜</span>{close}",
             hue(&c.name),
             i * 60,
             c.icon,
@@ -212,6 +222,18 @@ fn grid(cards: &[Card]) -> String {
         );
     }
     html + "</div>"
+}
+
+/// One card per site name (gmail.com and mail.google.com are both "Gmail").
+fn site_cards(domains: &[String]) -> Vec<Card> {
+    let mut cards: Vec<Card> = Vec::new();
+    for d in domains {
+        let card = site_card(d);
+        if !cards.iter().any(|c| c.name == card.name) {
+            cards.push(card);
+        }
+    }
+    cards
 }
 
 fn section(n: usize, title: &str) -> String {
@@ -272,6 +294,7 @@ fn start_page() -> String {
             detail: "Upload, edit, reply to comments".into(),
             icon: STUDIO_ICON.into(),
             tag: None,
+            closed: false,
         });
         body += &next("My channel");
         body += &grid(&cards);
@@ -280,14 +303,24 @@ fn start_page() -> String {
         body += &next("Websites");
         body += "<p class=sub>Most websites are open. Type an address above.</p>";
     } else if !p.allowed_domains.is_empty() {
-        let mut cards: Vec<Card> = Vec::new();
-        for d in &p.allowed_domains {
-            let card = site_card(d);
-            if !cards.iter().any(|c| c.name == card.name) {
-                cards.push(card);
+        body += &next("Websites");
+        body += &grid(&site_cards(&p.allowed_domains));
+    }
+    let now = policy::now_minute();
+    for (name, cat) in &p.categories {
+        if cat.sites.is_empty() {
+            continue;
+        }
+        let mut cards = site_cards(&cat.sites);
+        if !cat.open_at(now) {
+            for c in &mut cards {
+                c.closed = true;
+                c.tag = Some(format!("OPENS {}", cat.opens()));
             }
         }
-        body += &next("Websites");
+        let mut title = name.replace(['-', '_'], " ");
+        title[..1].make_ascii_uppercase();
+        body += &next(&format!("{} · {}", esc(&title), cat.hours_label()));
         body += &grid(&cards);
     }
     if !p.youtube.allowed_channels.is_empty() {

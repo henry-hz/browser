@@ -24,6 +24,8 @@ pub enum Action {
     NewTab,
     CloseTab,
     FocusAddress,
+    /// F11: the page fills the screen; F11 again brings the tabs and toolbar back.
+    Fullscreen,
     Select(u32),
     Open(String),
     /// Re-apply our colors after CEF resets them on a theme change.
@@ -143,6 +145,15 @@ wrap_window_delegate! {
             });
             // Every browser must agree; those that don't will re-trigger the close.
             hosts.iter().fold(1, |all, h| all & h.try_close_browser())
+        }
+
+        /// Also when a video goes full screen or the window manager changes it.
+        fn on_window_fullscreen_transition(&self, window: Option<&mut Window>, is_completed: i32) {
+            if let Some(window) = window
+                && is_completed != 0
+            {
+                show_chrome(window.is_fullscreen() == 0);
+            }
         }
 
         fn on_theme_colors_changed(&self, window: Option<&mut Window>, _chrome_theme: i32) {
@@ -349,9 +360,24 @@ pub fn run(action: Action) {
                 a.select_all(0);
             }
         }
+        Action::Fullscreen => {
+            if let Some(window) = with(|ui| ui.window.clone()) {
+                let full = window.is_fullscreen() == 0;
+                window.set_fullscreen(full as i32);
+                show_chrome(!full);
+            }
+        }
         Action::Select(id) => activate(id),
         Action::Open(url) => open_tab(&url),
         Action::Restyle => restyle(),
+    }
+}
+
+/// Show or hide the tab strip and toolbar (hidden while full screen).
+fn show_chrome(visible: bool) {
+    let (strip, toolbar) = with(|ui| (ui.strip.clone(), ui.toolbar.clone()));
+    for panel in [strip, toolbar].into_iter().flatten() {
+        panel.set_visible(visible as i32);
     }
 }
 

@@ -1,0 +1,88 @@
+# What is locked for the child's account on his machine.
+#
+# Everything listed here is blocked ONLY for the users below; the parents'
+# accounts keep full access. A program that is not installed is skipped, and
+# blocked automatically if it is installed later (re-checked after every apt run).
+#
+# Change it:
+#   make lock-add APP=steam         add a program (name, path or snap) and apply
+#   make lock-remove APP=curl       unblock it and take it off this list
+#   make lock-edit                  edit this file, checked, then applied
+#   make lock                       apply this file as it is
+#   make lock-status                what is blocked right now
+#   make lock-clean                 unblock everything and remove the lockdown
+# Add HOST=you@yossi-pc to do it on another machine over SSH.
+
+# The children's accounts. Never put a parent here.
+users:
+  - yossi
+
+# Opens links from other apps (mail, documents, Help) in Safe Browser.
+# Empty = leave each user's default browser alone.
+default_browser: safe-browser.desktop
+
+# Snap apps, by name (as `snap list` shows them).
+snaps:
+  - firefox          # browser
+  - chromium         # browser
+  - thunderbird      # email; also shows web pages
+  - snap-store       # installs apps, shows web content
+
+# Programs, by full path. Links are followed, so the real file is blocked.
+programs:
+  # Other browsers (most are not installed; blocked if they ever are)
+  - /usr/bin/firefox
+  - /usr/bin/chromium
+  - /usr/bin/chromium-browser
+  - /usr/bin/google-chrome
+  - /usr/bin/google-chrome-stable
+  - /usr/bin/microsoft-edge
+  - /usr/bin/brave-browser
+  - /usr/bin/opera
+  - /usr/bin/vivaldi
+  - /usr/bin/epiphany
+  - /usr/bin/falkon
+  - /usr/bin/konqueror
+  - /usr/bin/qutebrowser
+  - /usr/bin/midori
+  - /usr/bin/lynx
+  - /usr/bin/w3m
+  - /usr/bin/links
+  - /usr/bin/elinks
+  - /usr/bin/tor
+  - /usr/bin/torbrowser-launcher
+  # Email
+  - /usr/bin/thunderbird
+  - /usr/bin/evolution
+  - /usr/bin/geary
+  # Torrents and downloads
+  - /usr/bin/transmission-gtk
+  - /usr/bin/transmission-cli
+  - /usr/bin/transmission-daemon
+  - /usr/bin/qbittorrent
+  - /usr/bin/deluge
+  - /usr/bin/ktorrent
+  - /usr/bin/curl
+  - /usr/bin/wget
+  - /usr/bin/aria2c
+  - /usr/bin/yt-dlp
+  - /usr/bin/youtube-dl
+  # Remote access and raw connections
+  - /usr/bin/remmina
+  - /usr/bin/remmina-file-wrapper
+  - /usr/bin/ssh
+  - /usr/bin/scp
+  - /usr/bin/sftp
+  - /usr/bin/telnet
+  - /usr/bin/ftp
+  - /usr/bin/nc
+  - /usr/bin/ncat
+  - /usr/bin/socat
+  # App stores and other ways to install software
+  - /usr/bin/flatpak
+  - /usr/bin/gnome-software
+  # Chat and games stores
+  - /usr/bin/discord
+  - /usr/bin/telegram-desktop
+  - /usr/bin/signal-desktop
+  - /usr/bin/steam

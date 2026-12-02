@@ -61,6 +61,62 @@ impl YoutubePolicy {
     }
 }
 
+/// Sites open only during set hours, e.g. `"entertainment": {"hours": "14:00-22:00", …}`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Category {
+    /// `HH:MM-HH:MM`, local time; the end is not included. An end earlier than
+    /// the start runs past midnight (`20:00-02:00`).
+    pub hours: String,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// `hours` in minutes since midnight, filled in by validation.
+    #[serde(skip)]
+    pub window: (u16, u16),
+}
+
+impl Category {
+    /// Whether the category is open at `minute` (minutes since local midnight).
+    pub fn open_at(&self, minute: u16) -> bool {
+        let (start, end) = self.window;
+        if start < end { (start..end).contains(&minute) } else { minute >= start || minute < end }
+    }
+
+    /// `"14:00"`: when it next opens.
+    pub fn opens(&self) -> String {
+        hhmm(self.window.0)
+    }
+
+    /// `"14:00–22:00"`, for people.
+    pub fn hours_label(&self) -> String {
+        format!("{}–{}", hhmm(self.window.0), hhmm(self.window.1))
+    }
+}
+
+fn hhmm(m: u16) -> String {
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// `"07:00-22:00"` → minutes since midnight (`24:00` is allowed as an end).
+pub fn parse_hours(raw: &str) -> Result<(u16, u16), PolicyError> {
+    let time = |t: &str| -> Option<u16> {
+        let (h, m) = t.trim().split_once(':')?;
+        let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+        (m < 60 && (h < 24 || (h == 24 && m == 0))).then_some(h * 60 + m)
+    };
+    match raw.split_once('-').and_then(|(a, b)| Some((time(a)?, time(b)?))) {
+        Some((a, b)) if a != b && a < 1440 => Ok((a, b % 1440)),
+        _ => err(format!("hours \"{raw}\" must look like \"07:00-22:00\"")),
+    }
+}
+
+/// Minutes since local midnight, now.
+pub fn now_minute() -> u16 {
+    use chrono::Timelike;
+    let t = chrono::Local::now();
+    (t.hour() * 60 + t.minute()) as u16
+}
+
 /// File next to the policy that holds the YouTube Data API key, so the policy
 /// itself can be shared or committed without the secret.
 pub const API_KEY_FILE: &str = "youtube-api-key";
@@ -79,6 +135,10 @@ pub struct Policy {
     pub allowed_domains: Vec<String>,
     #[serde(default)]
     pub blocked_domains: Vec<String>,
+    /// Sites open only during their category's hours (e.g. educational 07:00-22:00).
+    /// These hours win over `allowed_domains` and `default_policy`.
+    #[serde(default)]
+    pub categories: BTreeMap<String, Category>,
     #[serde(default)]
     pub youtube: YoutubePolicy,
     #[serde(default)]
@@ -127,6 +187,7 @@ impl Policy {
             default_policy: DefaultPolicy::Deny,
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
+            categories: BTreeMap::new(),
             youtube: YoutubePolicy::default(),
             downloads: false,
             devtools: false,
@@ -142,6 +203,21 @@ impl Policy {
             let _ = p.attach_sites(set);
         }
         p
+    }
+
+    /// The category a host belongs to (the most specific listed domain wins).
+    pub fn category_of(&self, host: &str) -> Option<(&str, &Category)> {
+        self.categories
+            .iter()
+            .flat_map(|(n, c)| c.sites.iter().filter(|d| crate::decide::domain_matches(host, d)).map(move |d| (d.len(), n, c)))
+            .max_by_key(|(len, _, _)| *len)
+            .map(|(_, n, c)| (n.as_str(), c))
+    }
+
+    /// Names of the categories open at `minute`; when this changes, open pages
+    /// must be checked again.
+    pub fn open_categories(&self, minute: u16) -> Vec<&str> {
+        self.categories.iter().filter(|(_, c)| c.open_at(minute)).map(|(n, _)| n.as_str()).collect()
     }
 
     /// Minutes allowed on `date` (`YYYY-MM-DD`): the daily limit plus that day's
@@ -208,6 +284,22 @@ impl Policy {
         }
         self.allowed_domains = normalize_domains(&self.allowed_domains, "allowed_domains")?;
         self.blocked_domains = normalize_domains(&self.blocked_domains, "blocked_domains")?;
+        let mut seen: BTreeMap<String, String> =
+            self.allowed_domains.iter().map(|d| (d.clone(), "allowed_domains".to_string())).collect();
+        for (name, cat) in &mut self.categories {
+            let ok = (1..=30).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+            if !ok {
+                return err(format!("categories: \"{name}\" must be a short lowercase name like \"educational\""));
+            }
+            cat.window = parse_hours(&cat.hours).map_err(|e| PolicyError(format!("categories.{name}: {e}")))?;
+            cat.sites = normalize_domains(&cat.sites, &format!("categories.{name}.sites"))?;
+            for d in &cat.sites {
+                if let Some(other) = seen.insert(d.clone(), format!("categories.{name}")) {
+                    return err(format!("{d} is in both {other} and categories.{name}; keep it in one place"));
+                }
+            }
+        }
 
         let yt = &mut self.youtube;
         yt.allowed_channels = normalize_channels(&yt.allowed_channels, "allowed_channels")?;

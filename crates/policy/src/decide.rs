@@ -2,7 +2,7 @@
 //! look something up first. Hosts covered by a site file (see `crate::sites`)
 //! are decided by its rules; all others by the website lists.
 
-use crate::config::{DefaultPolicy, Policy};
+use crate::config::{DefaultPolicy, Policy, now_minute};
 use crate::sites::expr::{Builtin, Env};
 use crate::sites::{Action, Provider, RouteMatch, Site, SiteData, host_in, render};
 use url::Url;
@@ -61,9 +61,12 @@ impl Policy {
         list.iter().any(|d| domain_matches(host, d))
     }
 
-    fn host_allowed(&self, host: &str) -> bool {
+    fn host_allowed(&self, host: &str, now: u16) -> bool {
         if Self::domain_listed(&self.blocked_domains, host) {
             return false;
+        }
+        if let Some((_, cat)) = self.category_of(host) {
+            return cat.open_at(now);
         }
         match self.default_policy {
             DefaultPolicy::Allow => true,
@@ -71,9 +74,13 @@ impl Policy {
         }
     }
 
-    fn websites_verdict(&self, host: &str) -> Verdict {
-        if self.host_allowed(host) {
+    fn websites_verdict(&self, host: &str, now: u16) -> Verdict {
+        if self.host_allowed(host, now) {
             Verdict::Allow
+        } else if let Some((name, cat)) =
+            self.category_of(host).filter(|_| !Self::domain_listed(&self.blocked_domains, host))
+        {
+            deny(format!("{host} is for {name} time: open {}. Come back at {}.", cat.hours_label(), cat.opens()))
         } else {
             deny(format!("{host} is not on the list of allowed websites."))
         }
@@ -99,10 +106,15 @@ impl Policy {
 
     /// Decide whether `url` may be loaded into a frame of the given kind.
     pub fn evaluate(&self, url: &str, frame: FrameKind) -> Verdict {
-        self.evaluate_depth(url, frame, 0)
+        self.evaluate_at(url, frame, now_minute())
     }
 
-    fn evaluate_depth(&self, url: &str, frame: FrameKind, depth: u8) -> Verdict {
+    /// [`Policy::evaluate`] at `now`, minutes since local midnight.
+    pub fn evaluate_at(&self, url: &str, frame: FrameKind, now: u16) -> Verdict {
+        self.evaluate_depth(url, frame, 0, now)
+    }
+
+    fn evaluate_depth(&self, url: &str, frame: FrameKind, depth: u8, now: u16) -> Verdict {
         let Ok(parsed) = Url::parse(url) else {
             return deny("That address is not valid.");
         };
@@ -131,15 +143,16 @@ impl Policy {
             return deny("That address has no host.");
         }
         match self.engine.set.site_for(&host) {
-            Some((i, site)) => self.evaluate_site(site, &self.engine.data[i], &parsed, &host, frame, depth),
-            None => self.websites_verdict(&host),
+            Some((i, site)) => self.evaluate_site(site, &self.engine.data[i], &parsed, &host, frame, depth, now),
+            None => self.websites_verdict(&host, now),
         }
     }
 
     /// The site file's rules, in order; the first that applies decides.
-    fn evaluate_site(&self, site: &Site, data: &SiteData, url: &Url, host: &str, frame: FrameKind, depth: u8) -> Verdict {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_site(&self, site: &Site, data: &SiteData, url: &Url, host: &str, frame: FrameKind, depth: u8, now: u16) -> Verdict {
         let m = site.route(url, host);
-        let env = SiteEnv { policy: self, data, host, captures: &m.captures, owner: None, own_page: false };
+        let env = SiteEnv { policy: self, data, host, captures: &m.captures, owner: None, own_page: false, now };
         let capture = |name: &str| m.get(name).map(str::to_string);
         for rule in &site.rules {
             let applies = (rule.hosts.is_empty() || host_in(host, &rule.hosts))
@@ -151,11 +164,11 @@ impl Policy {
             return match &rule.action {
                 Action::Allow => Verdict::Allow,
                 Action::Deny(reason) => deny(render(reason, capture)),
-                Action::Websites => self.websites_verdict(host),
+                Action::Websites => self.websites_verdict(host, now),
                 Action::Follow(param) => {
                     let target = url.query_pairs().find(|(k, _)| k == param.as_str()).map(|(_, v)| v.into_owned());
                     match target {
-                        Some(t) if depth == 0 => self.evaluate_depth(&t, frame, 1),
+                        Some(t) if depth == 0 => self.evaluate_depth(&t, frame, 1, now),
                         _ => deny("That link could not be checked."),
                     }
                 }
@@ -176,7 +189,7 @@ impl Policy {
     fn lookup_verdict(&self, provider: Provider, info: &ChannelInfo) -> Verdict {
         for (i, site) in self.engine.set.sites.iter().enumerate() {
             let Some(lookup) = site.lookup_for(provider) else { continue };
-            let env = SiteEnv { policy: self, data: &self.engine.data[i], host: "", captures: &[], owner: Some(info), own_page: false };
+            let env = SiteEnv { policy: self, data: &self.engine.data[i], host: "", captures: &[], owner: Some(info), own_page: false, now: 0 };
             if lookup.allow_if.eval(&env) {
                 return Verdict::Allow;
             }
@@ -220,6 +233,7 @@ impl Policy {
             captures: &m.captures,
             owner: None,
             own_page: own_channel_page,
+            now: now_minute(),
         };
         let on = |w: &Option<crate::sites::expr::Expr>| w.as_ref().is_none_or(|w| w.eval(&env));
         Some(Tweaks {
@@ -246,6 +260,8 @@ struct SiteEnv<'a> {
     captures: &'a [(String, String)],
     owner: Option<&'a ChannelInfo>,
     own_page: bool,
+    /// Minutes since local midnight, for category hours.
+    now: u16,
 }
 
 impl Env for SiteEnv<'_> {
@@ -266,7 +282,7 @@ impl Env for SiteEnv<'_> {
 
     fn builtin(&self, b: Builtin) -> bool {
         match b {
-            Builtin::HostAllowed => self.policy.host_allowed(self.host),
+            Builtin::HostAllowed => self.policy.host_allowed(self.host, self.now),
             Builtin::HostBlocked => Policy::domain_listed(&self.policy.blocked_domains, self.host),
             Builtin::OwnChannelPage => self.own_page,
         }

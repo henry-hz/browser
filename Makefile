@@ -16,6 +16,11 @@ REMOTE_DIR ?= safe-browser-dist
 INSTALL  ?= /usr/bin/install
 # Where `make log-html` saves the history page on this machine.
 LOG_HTML ?= target/browsing-history.html
+# What is locked for his account (other browsers, torrents, download tools…).
+LOCK_FILE ?= config/lockdown.yaml
+# How root commands run on this machine (pkexec shows a password window instead).
+SUDO     ?= sudo
+LOCKDOWN  = /usr/bin/python3 -I $(CURDIR)/tools/lockdown.py
 
 # The admin tool: on Yossi's machine over SSH when HOST is set, otherwise on the
 # development settings here.
@@ -52,9 +57,17 @@ SITES, CHANNELS AND TIME
   make log-html DAY=week                the same as a web page, saved and opened here
                                         ($(LOG_HTML)); search box, "Blocked" filter
 
-  make allow SITE=brilliant.org         allow a website (a full URL works too)
+  make allow SITE=brilliant.org         allow a website all day (a full URL works too)
+  make allow SITE=bhol.co.il CAT=entertainment
+                                        allow it only during that category's hours
+  make hours CAT=entertainment HOURS=14:00-22:00
+                                        set a category's hours (creates it if new)
   make block SITE=somesite.com          block a website (only with "default_policy": "allow")
   make remove-site SITE=kolel.org       take a website off the lists
+
+  Categories (in the settings file): educational 07:00-22:00, entertainment
+  14:00-22:00. Outside its hours a site is blocked ("Opens at 14:00") and shown
+  dimmed on the start page; open pages are closed when the time ends.
 
   make channel-add CHANNEL=@nasa        allow a YouTube channel (@handle, UC… ID or URL)
   make channel-own CHANNEL=@name        his own channel: sign-in, Studio, comments
@@ -119,8 +132,22 @@ PUT IT ON YOSSI'S MACHINE (once, and again after every update)
        cd safe-browser && sudo make install DIST=.
 
 LOCK IT DOWN ON HIS MACHINE
-  - Remove or block other browsers (Firefox, Chromium) for his account.
-  - Keep NextDNS (or similar) on the network as a second layer.
+  Other browsers, email, torrents, remote desktop and download tools are blocked
+  for his account only (yours keeps them). The list is $(LOCK_FILE): who is
+  locked, the snaps and the programs, each with a comment. Programs that are not
+  installed are blocked as soon as they are; blocks are re-applied after every
+  apt run (upgrades replace programs). Add HOST=you@yossi-pc for his machine.
+
+  make lock                             apply $(LOCK_FILE) (installs the lockdown the first time)
+  make lock-status                      what is blocked right now
+  make lock-add APP=steam               block a program too (name, /full/path or snap:name)
+  make lock-remove APP=ssh              unblock it and take it off the list
+  make lock-edit                        edit the list, checked, then applied
+  make lock-clean                       unblock everything and remove the lockdown
+
+  It also makes Safe Browser his default browser (default_browser in the file).
+  Not covered: a program he downloads into his own folder. Keep NextDNS (or
+  similar) on the network as a second layer.
   - Where things are:
       /etc/safe-browser/            settings and YouTube key (root only: he can't change them)
       ~/.local/share/safe-browser/  everything the browser writes, in his account:
@@ -139,7 +166,7 @@ export HELP
 
 .PHONY: help run build test check admin dist install uninstall deploy remote clean \
 	status show edit log log-html allow block remove-site channel-add channel-own channel-remove channel-ids \
-	addtime limit apikey site-check
+	addtime limit apikey site-check hours lock lock-status lock-add lock-remove lock-edit lock-clean
 
 help:
 	@echo "$$HELP"
@@ -198,7 +225,13 @@ endif
 allow block:
 	$(call need,SITE,make $@ SITE=example.org)
 	@echo "→ $(WHERE)"
-	$(ADMIN) $@ $(call quote,$(SITE))
+	$(ADMIN) $@ $(call quote,$(SITE)) $(if $(CAT),--category $(call quote,$(CAT)))
+
+hours:
+	$(call need,CAT,make $@ CAT=entertainment HOURS=14:00-22:00)
+	$(call need,HOURS,make $@ CAT=entertainment HOURS=14:00-22:00)
+	@echo "→ $(WHERE)"
+	$(ADMIN) hours $(call quote,$(CAT) $(HOURS))
 
 remove-site:
 	$(call need,SITE,make $@ SITE=example.org)
@@ -233,6 +266,43 @@ addtime limit:
 	$(call need,MIN,make $@ MIN=30)
 	@echo "→ $(WHERE)"
 	$(ADMIN) $@ $(call quote,$(MIN))
+
+# ---- lockdown: other internet apps blocked for his account ---------------------
+
+# The list lives in $(LOCK_FILE) here; `make lock` copies it (with the tool) to
+# /etc/safe-browser/lockdown.yaml there and applies it.
+ifeq ($(strip $(HOST)),)
+lock:
+	@$(LOCKDOWN) check $(LOCK_FILE)
+	$(SUDO) $(LOCKDOWN) install $(CURDIR)/$(LOCK_FILE)
+
+lock-status:
+	@$(LOCKDOWN) status
+
+lock-clean:
+	$(SUDO) $(LOCKDOWN) clean
+else
+lock:
+	@$(LOCKDOWN) check $(LOCK_FILE)
+	ssh $(HOST) 'mkdir -p $(REMOTE_DIR)-lockdown'
+	scp -q tools/lockdown.py $(LOCK_FILE) $(HOST):$(REMOTE_DIR)-lockdown/
+	ssh -t $(HOST) 'sudo /usr/bin/python3 -I $(REMOTE_DIR)-lockdown/lockdown.py install $(REMOTE_DIR)-lockdown/lockdown.yaml'
+
+lock-status:
+	ssh $(HOST) /usr/local/sbin/safe-browser-lockdown status
+
+lock-clean:
+	ssh -t $(HOST) sudo /usr/local/sbin/safe-browser-lockdown clean
+endif
+
+lock-add lock-remove:
+	$(call need,APP,make $@ APP=name)
+	@for a in $(APP); do $(LOCKDOWN) $(subst lock-,,$@) $(LOCK_FILE) "$$a" || exit 1; done
+	@$(MAKE) --no-print-directory lock
+
+lock-edit:
+	$${EDITOR:-nano} $(LOCK_FILE)
+	@$(MAKE) --no-print-directory lock
 
 # ---- release package -----------------------------------------------------------
 

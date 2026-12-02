@@ -265,6 +265,7 @@ wrap_keyboard_handler! {
                 (true, false, 0x57) => Action::CloseTab,      // Ctrl+W
                 (true, false, 0x4C) => Action::FocusAddress,  // Ctrl+L
                 (true, false, 0x52) | (false, false, 0x74) => Action::Reload, // Ctrl+R, F5
+                (false, false, 0x7A) => Action::Fullscreen,   // F11
                 (false, true, 0x25) => Action::Back,          // Alt+Left
                 (false, true, 0x27) => Action::Forward,       // Alt+Right
                 (true, false, 0x53) => return 1,              // Ctrl+S: no "save page"

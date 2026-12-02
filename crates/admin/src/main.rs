@@ -29,9 +29,13 @@ USAGE: safe-browser-admin [--policy FILE] [--usage FILE] [--history DIR] COMMAND
                              --html prints a web page instead (save it with > file.html)
   addtime MINUTES            extra time for today only (negative takes time away)
   limit MINUTES | off        daily screen-time limit
-  allow SITE...              allow websites (example.org or a full URL)
+  allow SITE...              allow websites all day (example.org or a full URL)
+  allow SITE... --category NAME
+                             allow them only during that category's hours
+  hours NAME HH:MM-HH:MM     set a category's hours (creates it if new),
+                             e.g. hours entertainment 14:00-22:00
   block SITE...              block websites (only matters with \"default_policy\": \"allow\")
-  remove SITE...             take websites off both lists
+  remove SITE...             take websites off every list
   channel add CHANNEL...     allow YouTube channels (@handle, UC… ID or channel URL)
   channel manage CHANNEL...  the child's own channels (sign-in, Studio, comments)
   channel remove CHANNEL...  take channels off both lists
@@ -62,6 +66,7 @@ fn run(args: Vec<String>) -> Res<()> {
     let mut policy_path = PathBuf::from(DEFAULT_POLICY);
     let mut usage_path = None;
     let mut history_dir = None;
+    let mut category = None;
     let mut rest = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -69,6 +74,7 @@ fn run(args: Vec<String>) -> Res<()> {
             "--policy" => policy_path = it.next().ok_or("--policy needs a file")?.into(),
             "--usage" => usage_path = Some(PathBuf::from(it.next().ok_or("--usage needs a file")?)),
             "--history" => history_dir = Some(PathBuf::from(it.next().ok_or("--history needs a folder")?)),
+            "--category" => category = Some(it.next().ok_or("--category needs a name")?),
             "-h" | "--help" | "help" => {
                 print!("{HELP}");
                 return Ok(());
@@ -91,7 +97,8 @@ fn run(args: Vec<String>) -> Res<()> {
         ("log", args) => history::log(history_dir.as_deref(), args),
         ("addtime", [m]) => add_time(file, m),
         ("limit", [m]) => limit(file, m),
-        ("allow", sites @ [_, ..]) => change(file, |doc, out| allow(doc, sites, out)),
+        ("allow", sites @ [_, ..]) => change(file, |doc, out| allow(doc, sites, category.as_deref(), out)),
+        ("hours", [name, hours]) => change(file, |doc, out| set_hours(doc, name, hours, out)),
         ("block", sites @ [_, ..]) => change(file, |doc, out| block(doc, sites, out)),
         ("remove", sites @ [_, ..]) => change(file, |doc, out| remove_sites(doc, sites, out)),
         ("channel", ["ids"]) => change(file, |doc, out| channels::to_ids(file, doc, out)),
@@ -214,22 +221,80 @@ fn site(raw: &str) -> Res<String> {
     Ok(d.strip_prefix("www.").map(str::to_string).unwrap_or(d))
 }
 
-fn allow(doc: &mut Map<String, Value>, sites: &[&str], out: &mut Out) -> Res<()> {
+/// The categories object, if the file has one.
+fn categories(doc: &mut Map<String, Value>) -> Option<&mut Map<String, Value>> {
+    doc.get_mut("categories").and_then(Value::as_object_mut)
+}
+
+/// Take `d` out of every category; returns the names it was in.
+fn drop_from_categories(doc: &mut Map<String, Value>, d: &str) -> Vec<String> {
+    let mut from = Vec::new();
+    for (name, cat) in categories(doc).into_iter().flatten() {
+        if let Some(sites) = cat.get_mut("sites").and_then(Value::as_array_mut)
+            && drop_item(sites, d, norm_domain)
+        {
+            from.push(name.clone());
+        }
+    }
+    from
+}
+
+/// A site lives in one place: all day (`allowed_domains`) or in one category.
+fn allow(doc: &mut Map<String, Value>, sites: &[&str], category: Option<&str>, out: &mut Out) -> Res<()> {
+    if let Some(name) = category
+        && !categories(doc).is_some_and(|c| c.contains_key(name))
+    {
+        return Err(format!("there is no category \"{name}\"; create it first: hours {name} 14:00-22:00"));
+    }
     for raw in sites {
         let d = site(raw)?;
         if drop_item(list(doc, &["blocked_domains"])?, &d, norm_domain) {
             out.push(format!("- {d} is no longer blocked"));
         }
-        let added = add(list(doc, &["allowed_domains"])?, &d, norm_domain);
-        out.push(format!("{} {d}", if added { "+ allowed" } else { "  already allowed:" }));
+        let was_all_day = drop_item(list(doc, &["allowed_domains"])?, &d, norm_domain);
+        let was_in = drop_from_categories(doc, &d);
+        let (key, place) = match category {
+            Some(name) => (vec!["categories", name, "sites"], format!("during {name} hours")),
+            None => (vec!["allowed_domains"], "all day".to_string()),
+        };
+        add(list(doc, &key)?, &d, norm_domain);
+        let before = match (was_all_day, was_in.first()) {
+            (true, _) => Some("all day".to_string()),
+            (_, Some(n)) => Some(format!("during {n} hours")),
+            _ => None,
+        };
+        out.push(match before {
+            Some(b) if b == place => format!("  already allowed {place}: {d}"),
+            Some(b) => format!("~ {d}: now {place} (was {b})"),
+            None => format!("+ allowed {place}: {d}"),
+        });
     }
+    Ok(())
+}
+
+fn set_hours(doc: &mut Map<String, Value>, name: &str, hours: &str, out: &mut Out) -> Res<()> {
+    let (a, b) = policy::parse_hours(hours).map_err(|e| e.to_string())?;
+    let hours = format!("{:02}:{:02}-{:02}:{:02}", a / 60, a % 60, b / 60, b % 60).replace("-00:00", "-24:00");
+    let cats = doc
+        .entry("categories")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("\"categories\" must be an object")?;
+    let new = !cats.contains_key(name);
+    let cat = cats
+        .entry(name)
+        .or_insert_with(|| serde_json::json!({ "hours": "", "sites": [] }))
+        .as_object_mut()
+        .ok_or_else(|| format!("categories.{name} must be an object"))?;
+    cat.insert("hours".into(), hours.clone().into());
+    out.push(format!("{} {name}: {hours}", if new { "+ new category" } else { "~ hours of" }));
     Ok(())
 }
 
 fn block(doc: &mut Map<String, Value>, sites: &[&str], out: &mut Out) -> Res<()> {
     for raw in sites {
         let d = site(raw)?;
-        if drop_item(list(doc, &["allowed_domains"])?, &d, norm_domain) {
+        if drop_item(list(doc, &["allowed_domains"])?, &d, norm_domain) | !drop_from_categories(doc, &d).is_empty() {
             out.push(format!("- {d} is no longer allowed"));
         }
         let added = add(list(doc, &["blocked_domains"])?, &d, norm_domain);
@@ -243,7 +308,8 @@ fn remove_sites(doc: &mut Map<String, Value>, sites: &[&str], out: &mut Out) -> 
         let d = site(raw)?;
         let a = drop_item(list(doc, &["allowed_domains"])?, &d, norm_domain);
         let b = drop_item(list(doc, &["blocked_domains"])?, &d, norm_domain);
-        out.push(format!("{} {d}", if a || b { "- removed" } else { "  was not listed:" }));
+        let c = !drop_from_categories(doc, &d).is_empty();
+        out.push(format!("{} {d}", if a || b || c { "- removed" } else { "  was not listed:" }));
     }
     Ok(())
 }
