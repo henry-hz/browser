@@ -3,6 +3,7 @@
 
 mod app;
 mod client;
+mod history;
 mod nav;
 mod pages;
 mod state;
@@ -50,12 +51,9 @@ fn main() -> ExitCode {
         eprintln!("cannot create {}: {e}", data_dir.display());
         return ExitCode::FAILURE;
     }
-    let api_key = active
-        .policy
-        .youtube
-        .api_key
-        .clone()
-        .or_else(|| std::env::var("YOUTUBE_API_KEY").ok().filter(|k| !k.is_empty()));
+    state::move_old_browser_files(&data_dir);
+    history::prune(&data_dir);
+    let api_key = state::api_key_for(&active);
     state::init(state::Shared {
         resolver: youtube::Resolver::new(api_key),
         usage: Mutex::new(state::load_usage(&data_dir)),
@@ -63,10 +61,11 @@ fn main() -> ExitCode {
         data_dir: data_dir.clone(),
     });
 
-    let cache = data_dir.join("profile");
+    let browser_dir = state::browser_dir(&data_dir);
+    let cache = browser_dir.join("profile");
     let settings = Settings {
         no_sandbox: 0,
-        root_cache_path: CefString::from(data_dir.to_string_lossy().as_ref()),
+        root_cache_path: CefString::from(browser_dir.to_string_lossy().as_ref()),
         cache_path: CefString::from(cache.to_string_lossy().as_ref()),
         persist_session_cookies: 1,
         remote_debugging_port: 0,

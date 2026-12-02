@@ -14,6 +14,8 @@ DIST     ?= target/dist/safe-browser
 REMOTE_DIR ?= safe-browser-dist
 # Full path: a personal `install` script earlier in PATH must not be picked up.
 INSTALL  ?= /usr/bin/install
+# Where `make log-html` saves the history page on this machine.
+LOG_HTML ?= target/browsing-history.html
 
 # The admin tool: on Yossi's machine over SSH when HOST is set, otherwise on the
 # development settings here.
@@ -45,6 +47,11 @@ SITES, CHANNELS AND TIME
   make show                             print the settings file
   make edit                             edit the settings file (checked before saving)
 
+  make log                              every page he opened or was stopped from, today
+  make log DAY=yesterday                also DAY=week, month, all, 3 (days) or 2026-12-01
+  make log-html DAY=week                the same as a web page, saved and opened here
+                                        ($(LOG_HTML)); search box, "Blocked" filter
+
   make allow SITE=brilliant.org         allow a website (a full URL works too)
   make block SITE=somesite.com          block a website (only with "default_policy": "allow")
   make remove-site SITE=kolel.org       take a website off the lists
@@ -52,15 +59,34 @@ SITES, CHANNELS AND TIME
   make channel-add CHANNEL=@nasa        allow a YouTube channel (@handle, UC… ID or URL)
   make channel-own CHANNEL=@name        his own channel: sign-in, Studio, comments
   make channel-remove CHANNEL=@nasa     take a channel off the lists
+  make channel-ids                      switch @handle entries to channel IDs (needs the key below)
 
   make addtime MIN=30                   extra minutes for today only (MIN=-15 takes away)
   make limit MIN=90                     daily limit in minutes (MIN=off = unlimited)
 
+  make apikey KEY=AIza…                 set the YouTube API key (tested before saving)
+  make apikey KEY=off                   remove it
+
   A change that does not pass the checks is refused and nothing is saved.
   If the file is broken anyway, the browser keeps the last good settings.
-  Changing the YouTube API key needs a browser restart.
   Over SSH it asks for your sudo password there. Directly on his machine:
   sudo safe-browser-admin help
+
+YOUTUBE API KEY (recommended)
+  Without a key, channels are matched by @handle, which a channel can rename and
+  someone else can later claim. With a key they are stored by channel ID, which
+  never changes (the start page still shows the @handle).
+  1. Go to https://console.cloud.google.com/ and create a project (any name).
+  2. "APIs & Services" → "Library" → "YouTube Data API v3" → Enable.
+  3. "APIs & Services" → "Credentials" → "Create credentials" → "API key".
+  4. Edit the key → "API restrictions" → "Restrict key" → YouTube Data API v3 → Save.
+  5. make apikey KEY=AIza… [HOST=…]     tests the key, saves it next to the settings
+     make channel-ids [HOST=…]          switches the existing channels to IDs
+  It is free: the daily quota (10,000 lookups) is far more than one browser needs,
+  and lookups are cached for a day.
+  The key is stored in youtube-api-key next to the settings file (never in git).
+  Yossi can read it (the browser runs as him); with step 4 it only works for YouTube
+  lookups. If the key stops working, unchecked videos are blocked, not let through.
 
 DEVELOPMENT (this machine)
   make run                              build and start the browser (settings: config/policy.json)
@@ -84,8 +110,13 @@ PUT IT ON YOSSI'S MACHINE (once, and again after every update)
 LOCK IT DOWN ON HIS MACHINE
   - Remove or block other browsers (Firefox, Chromium) for his account.
   - Keep NextDNS (or similar) on the network as a second layer.
-  - His time counter lives in his home folder (~/.local/share/safe-browser/usage.json),
-    so he could reset it by editing it.
+  - Where things are:
+      /etc/safe-browser/            settings and YouTube key (root only: he can't change them)
+      ~/.local/share/safe-browser/  everything the browser writes, in his account:
+          history/                  the log (one file per day, kept 90 days)
+          usage.json                today's screen time
+          browser/                  Chromium's data: logins, cookies, cache, chrome_debug.log
+    He could edit or delete his own files; a day missing from `make log` is a sign.
 
 OTHER TARGETS
   make dist                       release build packed into $(DIST)
@@ -96,7 +127,8 @@ endef
 export HELP
 
 .PHONY: help run build test check admin dist install uninstall deploy remote clean \
-	status show edit allow block remove-site channel-add channel-own channel-remove addtime limit
+	status show edit log log-html allow block remove-site channel-add channel-own channel-remove channel-ids \
+	addtime limit apikey
 
 help:
 	@echo "$$HELP"
@@ -126,6 +158,24 @@ status show edit:
 	@echo "→ $(WHERE)"
 	$(ADMIN) $@
 
+# DAY: today (default), yesterday, week, month, all, a number of days, or YYYY-MM-DD.
+log:
+	@echo "→ $(WHERE)"
+	$(ADMIN) log $(call quote,$(DAY))
+
+# Over SSH the page is written in your home there (by you, not root), then copied here.
+log-html:
+	@mkdir -p $(dir $(LOG_HTML))
+ifeq ($(strip $(HOST)),)
+	@cargo build -q -p safe-browser-admin
+	target/debug/safe-browser-admin log --html $(call quote,$(DAY)) > $(LOG_HTML)
+else
+	ssh -t $(HOST) "sudo safe-browser-admin log --html $(if $(DAY),'$(DAY)') > safe-browser-history.html"
+	scp -q $(HOST):safe-browser-history.html $(LOG_HTML)
+endif
+	@echo "Saved $(LOG_HTML)"
+	@xdg-open $(LOG_HTML) >/dev/null 2>&1 & true
+
 allow block:
 	$(call need,SITE,make $@ SITE=example.org)
 	@echo "→ $(WHERE)"
@@ -150,6 +200,15 @@ channel-remove:
 	$(call need,CHANNEL,make $@ CHANNEL=@name)
 	@echo "→ $(WHERE)"
 	$(ADMIN) channel remove $(call quote,$(CHANNEL))
+
+channel-ids:
+	@echo "→ $(WHERE)"
+	$(ADMIN) channel ids
+
+apikey:
+	$(call need,KEY,make $@ KEY=AIza…)
+	@echo "→ $(WHERE)"
+	$(ADMIN) apikey $(call quote,$(KEY))
 
 addtime limit:
 	$(call need,MIN,make $@ MIN=30)

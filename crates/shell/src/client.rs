@@ -1,7 +1,7 @@
 //! Per-browser CEF handlers. Each one is a thin adapter onto `nav`, `ui` or the policy.
 
 use crate::ui::{self, Action};
-use crate::{nav, state, tasks};
+use crate::{history, nav, state, tasks};
 use cef::*;
 
 wrap_client! {
@@ -104,6 +104,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
+                history::tab_closed(browser.identifier());
                 ui::browser_closed(browser);
             }
         }
@@ -131,7 +132,10 @@ wrap_display_handler! {
 
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let (Some(browser), Some(title)) = (browser, title) {
-                ui::title_changed(browser, &title.to_string());
+                let title = title.to_string();
+                ui::title_changed(browser, &title);
+                let url = browser.main_frame().map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+                history::title(browser.identifier(), &url, &title);
             }
         }
     }

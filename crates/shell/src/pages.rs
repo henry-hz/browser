@@ -184,11 +184,12 @@ fn site_card(domain: &str) -> Card {
     }
 }
 
-fn channel_card(channel: &str, detail: &str, tag: Option<&'static str>) -> Card {
+/// `channel` is the list entry (`@handle` or `UC…`); `label` is what to show.
+fn channel_card(channel: &str, label: &str, detail: &str, tag: Option<&'static str>) -> Card {
     let path = if channel.starts_with('@') { channel.to_string() } else { format!("channel/{channel}") };
     Card {
         href: format!("https://www.youtube.com/{path}/videos"),
-        name: channel.to_string(),
+        name: label.to_string(),
         detail: detail.to_string(),
         icon: PLAY_ICON.to_string(),
         tag,
@@ -264,7 +265,7 @@ fn start_page() -> String {
     };
     if p.manages_channels() {
         let mut cards: Vec<Card> =
-            p.youtube.managed_channels.iter().map(|c| channel_card(c, "Your channel", Some("OWNER"))).collect();
+            p.youtube.managed_channels.iter().map(|c| channel_card(c, p.youtube.label(c), "Your channel", Some("OWNER"))).collect();
         cards.push(Card {
             href: format!("https://{STUDIO_HOST}/"),
             name: "YouTube Studio".into(),
@@ -291,7 +292,7 @@ fn start_page() -> String {
     }
     if !p.youtube.allowed_channels.is_empty() {
         let cards: Vec<Card> =
-            p.youtube.allowed_channels.iter().map(|c| channel_card(c, "YouTube channel", None)).collect();
+            p.youtube.allowed_channels.iter().map(|c| channel_card(c, p.youtube.label(c), "YouTube channel", None)).collect();
         body += &next("YouTube channels");
         body += &grid(&cards);
     }

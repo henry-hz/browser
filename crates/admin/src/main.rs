@@ -3,9 +3,12 @@
 //! validation before it is written, and the file is replaced atomically; the
 //! running browser picks it up within 15 seconds.
 
+mod channels;
+mod history;
+mod report;
 mod usage;
 
-use policy::{Policy, normalize_channel, normalize_domain};
+use policy::{Policy, normalize_domain};
 use serde_json::{Map, Value};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,10 +20,13 @@ const DEFAULT_POLICY: &str = "/etc/safe-browser/policy.json";
 const HELP: &str = "\
 safe-browser-admin — change Safe Browser's settings (run with sudo)
 
-USAGE: safe-browser-admin [--policy FILE] [--usage FILE] COMMAND
+USAGE: safe-browser-admin [--policy FILE] [--usage FILE] [--history DIR] COMMAND
 
   status                     time used and left today, top sites, what is allowed
   show                       print the settings file
+  log [PERIOD] [--html]      every page opened or blocked; PERIOD is today (default),
+                             yesterday, week, month, all, a number of days or YYYY-MM-DD;
+                             --html prints a web page instead (save it with > file.html)
   addtime MINUTES            extra time for today only (negative takes time away)
   limit MINUTES | off        daily screen-time limit
   allow SITE...              allow websites (example.org or a full URL)
@@ -29,15 +35,18 @@ USAGE: safe-browser-admin [--policy FILE] [--usage FILE] COMMAND
   channel add CHANNEL...     allow YouTube channels (@handle, UC… ID or channel URL)
   channel manage CHANNEL...  the child's own channels (sign-in, Studio, comments)
   channel remove CHANNEL...  take channels off both lists
+  channel ids                switch @handle entries to channel IDs (needs an API key)
+  apikey KEY | off           set the YouTube Data API key (tested before saving)
   edit                       open the file in $EDITOR; it is checked before saving
 
   --policy FILE   settings file (default /etc/safe-browser/policy.json)
   --usage FILE    the child's usage.json (default: newest in /home/*/.local/share/safe-browser)
+  --history DIR   the child's history folder (default: same place, history/)
 ";
 
-const SAVED: &str = "Saved. The browser applies it within 15 seconds.";
+pub(crate) const SAVED: &str = "Saved. The browser applies it within 15 seconds.";
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -52,12 +61,14 @@ fn main() -> ExitCode {
 fn run(args: Vec<String>) -> Res<()> {
     let mut policy_path = PathBuf::from(DEFAULT_POLICY);
     let mut usage_path = None;
+    let mut history_dir = None;
     let mut rest = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--policy" => policy_path = it.next().ok_or("--policy needs a file")?.into(),
             "--usage" => usage_path = Some(PathBuf::from(it.next().ok_or("--usage needs a file")?)),
+            "--history" => history_dir = Some(PathBuf::from(it.next().ok_or("--history needs a folder")?)),
             "-h" | "--help" | "help" => {
                 print!("{HELP}");
                 return Ok(());
@@ -77,14 +88,17 @@ fn run(args: Vec<String>) -> Res<()> {
             print!("{}", read(file)?);
             Ok(())
         }
+        ("log", args) => history::log(history_dir.as_deref(), args),
         ("addtime", [m]) => add_time(file, m),
         ("limit", [m]) => limit(file, m),
         ("allow", sites @ [_, ..]) => change(file, |doc, out| allow(doc, sites, out)),
         ("block", sites @ [_, ..]) => change(file, |doc, out| block(doc, sites, out)),
         ("remove", sites @ [_, ..]) => change(file, |doc, out| remove_sites(doc, sites, out)),
+        ("channel", ["ids"]) => change(file, |doc, out| channels::to_ids(file, doc, out)),
         ("channel", [action, chans @ ..]) if !chans.is_empty() => {
-            change(file, |doc, out| channel(doc, action, chans, out))
+            change(file, |doc, out| channels::channel(file, doc, action, chans, out))
         }
+        ("apikey", [key]) => channels::set_api_key(file, key),
         ("edit", []) => edit(file),
         _ => Err(format!("unknown command or wrong arguments: {}\n\n{HELP}", rest.join(" "))),
     }
@@ -92,13 +106,13 @@ fn run(args: Vec<String>) -> Res<()> {
 
 // ---- file handling ------------------------------------------------------------
 
-fn read(path: &Path) -> Res<String> {
+pub(crate) fn read(path: &Path) -> Res<String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// Load the file as JSON (keeping key order), apply `edit`, validate, save, then
 /// report what changed.
-fn change(path: &Path, edit: impl FnOnce(&mut Map<String, Value>, &mut Out) -> Res<()>) -> Res<()> {
+pub(crate) fn change(path: &Path, edit: impl FnOnce(&mut Map<String, Value>, &mut Out) -> Res<()>) -> Res<()> {
     let mut doc: Value =
         serde_json::from_str(&read(path)?).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
     let obj = doc.as_object_mut().ok_or("the settings file must contain a JSON object")?;
@@ -114,12 +128,18 @@ fn change(path: &Path, edit: impl FnOnce(&mut Map<String, Value>, &mut Out) -> R
 }
 
 /// What a change did, printed only once it is saved.
-type Out = Vec<String>;
+pub(crate) type Out = Vec<String>;
 
 /// Validate with the browser's own rules, then replace the file in one step so the
 /// browser never sees a half-written file.
 fn save(path: &Path, text: &str) -> Res<()> {
     Policy::from_json(text).map_err(|e| format!("change rejected, nothing was saved: {e}"))?;
+    write_atomic(path, text)
+}
+
+/// Write `text` to a temporary file next to `path` (mode 0644), then rename it
+/// over `path`: readers see the old file or the new one, never half of it.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Res<()> {
     let name = path.file_name().ok_or("the settings path has no file name")?.to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.tmp"));
     let written = std::fs::OpenOptions::new()
@@ -142,7 +162,7 @@ fn save(path: &Path, text: &str) -> Res<()> {
 }
 
 /// The array at `obj[keys[0]][keys[1]]…`, created if missing.
-fn list<'a>(obj: &'a mut Map<String, Value>, keys: &[&str]) -> Res<&'a mut Vec<Value>> {
+pub(crate) fn list<'a>(obj: &'a mut Map<String, Value>, keys: &[&str]) -> Res<&'a mut Vec<Value>> {
     let (last, parents) = keys.split_last().ok_or("empty key path")?;
     let mut cur = obj;
     for k in parents {
@@ -159,7 +179,7 @@ fn list<'a>(obj: &'a mut Map<String, Value>, keys: &[&str]) -> Res<&'a mut Vec<V
 }
 
 /// Add `item` unless an entry normalizes to the same value. Returns `true` if added.
-fn add(list: &mut Vec<Value>, item: &str, norm: fn(&str) -> Option<String>) -> bool {
+pub(crate) fn add(list: &mut Vec<Value>, item: &str, norm: fn(&str) -> Option<String>) -> bool {
     let present = list.iter().any(|v| v.as_str().and_then(norm).as_deref() == Some(item));
     if !present {
         list.push(Value::String(item.to_string()));
@@ -168,7 +188,7 @@ fn add(list: &mut Vec<Value>, item: &str, norm: fn(&str) -> Option<String>) -> b
 }
 
 /// Remove entries that normalize to `item`. Returns `true` if any were removed.
-fn drop_item(list: &mut Vec<Value>, item: &str, norm: fn(&str) -> Option<String>) -> bool {
+pub(crate) fn drop_item(list: &mut Vec<Value>, item: &str, norm: fn(&str) -> Option<String>) -> bool {
     let before = list.len();
     list.retain(|v| v.as_str().and_then(norm).as_deref() != Some(item));
     list.len() != before
@@ -224,54 +244,6 @@ fn remove_sites(doc: &mut Map<String, Value>, sites: &[&str], out: &mut Out) -> 
         let a = drop_item(list(doc, &["allowed_domains"])?, &d, norm_domain);
         let b = drop_item(list(doc, &["blocked_domains"])?, &d, norm_domain);
         out.push(format!("{} {d}", if a || b { "- removed" } else { "  was not listed:" }));
-    }
-    Ok(())
-}
-
-// ---- YouTube channels ---------------------------------------------------------
-
-fn norm_channel(s: &str) -> Option<String> {
-    normalize_channel(s).ok()
-}
-
-/// `@Name`, a `UC…` ID, or a channel URL like `https://www.youtube.com/@Name/videos`.
-fn channel_ref(raw: &str) -> Res<String> {
-    let mut candidate = raw.trim().to_string();
-    if raw.contains("://") || raw.contains("youtube.com/") {
-        let full = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
-        let u = url::Url::parse(&full).map_err(|_| format!("\"{raw}\" is not a valid URL"))?;
-        let segs: Vec<&str> = u.path_segments().map(|s| s.collect()).unwrap_or_default();
-        candidate = match segs.as_slice() {
-            [h, ..] if h.starts_with('@') => h.to_string(),
-            ["channel", id, ..] => id.to_string(),
-            _ => return Err(format!("\"{raw}\" is not a channel URL (expected /@name or /channel/UC…)")),
-        };
-    }
-    normalize_channel(&candidate).map_err(|e| e.to_string())
-}
-
-fn channel(doc: &mut Map<String, Value>, action: &str, chans: &[&str], out: &mut Out) -> Res<()> {
-    const ALLOWED: [&str; 2] = ["youtube", "allowed_channels"];
-    const MANAGED: [&str; 2] = ["youtube", "managed_channels"];
-    for raw in chans {
-        let c = channel_ref(raw)?;
-        match action {
-            "add" => {
-                let added = add(list(doc, &ALLOWED)?, &c, norm_channel);
-                out.push(format!("{} {c}", if added { "+ allowed channel" } else { "  already allowed:" }));
-            }
-            "manage" => {
-                drop_item(list(doc, &ALLOWED)?, &c, norm_channel);
-                let added = add(list(doc, &MANAGED)?, &c, norm_channel);
-                out.push(format!("{} {c}", if added { "+ own channel (full control)" } else { "  already managed:" }));
-            }
-            "remove" => {
-                let a = drop_item(list(doc, &ALLOWED)?, &c, norm_channel);
-                let m = drop_item(list(doc, &MANAGED)?, &c, norm_channel);
-                out.push(format!("{} {c}", if a || m { "- removed channel" } else { "  was not listed:" }));
-            }
-            other => return Err(format!("unknown channel action \"{other}\" (use add, manage or remove)")),
-        }
     }
     Ok(())
 }

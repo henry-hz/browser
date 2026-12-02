@@ -5,18 +5,18 @@ use policy::{DefaultPolicy, Policy, Usage};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The child's usage file: the most recently written one under /home, or the
-/// current user's (useful when testing without sudo).
-fn find_usage() -> Option<PathBuf> {
-    let rel = ".local/share/safe-browser/usage.json";
+/// `rel` inside the child's data folder: the most recently written one under
+/// /home, or the current user's (useful when testing without sudo).
+pub fn find_child_file(rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(".local/share/safe-browser").join(rel);
     let mut candidates: Vec<PathBuf> = std::fs::read_dir("/home")
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| e.path().join(rel))
+        .map(|e| e.path().join(&rel))
         .collect();
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(rel));
+        candidates.push(PathBuf::from(home).join(&rel));
     }
     candidates
         .into_iter()
@@ -38,7 +38,7 @@ pub fn status(policy_path: &Path, usage_path: Option<&Path>) -> Res<()> {
     let today = today();
     println!("Settings   {}", policy_path.display());
 
-    let usage_path = usage_path.map(Path::to_path_buf).or_else(find_usage);
+    let usage_path = usage_path.map(Path::to_path_buf).or_else(|| find_child_file("usage.json"));
     let usage: Usage = match &usage_path {
         Some(p) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
@@ -85,7 +85,26 @@ pub fn status(policy_path: &Path, usage_path: Option<&Path>) -> Res<()> {
     };
     show("Websites", &policy.allowed_domains);
     show("Blocked", &policy.blocked_domains);
-    show("Channels", &policy.youtube.allowed_channels);
-    show("Own chan.", &policy.youtube.managed_channels);
+    let yt = &policy.youtube;
+    let named = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|c| match yt.label(c) {
+                l if l != c => format!("{l} ({c})"),
+                _ => c.clone(),
+            })
+            .collect()
+    };
+    show("Channels", &named(&yt.allowed_channels));
+    show("Own chan.", &named(&yt.managed_channels));
+    let key = crate::channels::api_key(policy_path, yt.api_key.as_deref()).is_some();
+    let by_handle = yt.allowed_channels.iter().chain(&yt.managed_channels).any(|c| c.starts_with('@'));
+    println!(
+        "YouTube    {}",
+        match (key, by_handle) {
+            (true, false) => "API key set; channels are checked by ID",
+            (true, true) => "API key set; some channels are still @handles (switch them: channel ids)",
+            (false, _) => "no API key; channels are checked by @handle only (add one: apikey KEY)",
+        }
+    );
     Ok(())
 }

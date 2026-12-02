@@ -127,7 +127,8 @@ fn youtube_restricted_mode() {
     assert_eq!(p.evaluate("https://www.youtube.com/embed/dQw4w9WgXcQ", FrameKind::Sub), Verdict::CheckVideo("dQw4w9WgXcQ".into()));
     assert_eq!(v("https://www.youtube.com/@goodchannel"), Verdict::Allow);
     assert_eq!(v("https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx/videos"), Verdict::Allow);
-    assert!(denied(v("https://www.youtube.com/@otherchannel")));
+    // The list also has a channel ID, which this handle might belong to: look it up.
+    assert_eq!(v("https://www.youtube.com/@otherchannel"), Verdict::CheckChannel("@otherchannel".into()));
     assert!(denied(v("https://www.youtube.com/")));
     assert!(denied(v("https://www.youtube.com/shorts/dQw4w9WgXcQ")));
     assert!(denied(v("https://www.youtube.com/results?search_query=x")));
@@ -242,4 +243,28 @@ fn extra_minutes_apply_to_their_date_only() {
     assert_eq!(unlimited.limit_on("2026-12-01"), None);
     assert!(Policy::from_json(r#"{"extra_minutes": {"today": 30}}"#).is_err());
     assert!(Policy::from_json(r#"{"extra_minutes": {"2026-12-01": 5000}}"#).is_err());
+}
+
+#[test]
+fn channel_ids_resolve_handle_pages_and_labels_grant_nothing() {
+    let id = "UCAuUUnT6oDeKwE6v1NGQxug";
+    let p = Policy::from_json(&format!(
+        r#"{{"youtube": {{"allowed_channels": ["{id}"], "channel_labels": {{"{id}": "@ted"}}}}}}"#
+    ))
+    .expect("valid");
+    // A handle page can't be judged from the handle alone: resolve it to an ID.
+    assert_eq!(p.evaluate("https://www.youtube.com/@TED/videos", MAIN), Verdict::CheckChannel("@ted".into()));
+    let resolved = |cid: &str| ChannelInfo { id: Some(cid.into()), handle: Some("@ted".into()), title: None };
+    assert_eq!(p.channel_verdict(&resolved(id)), Verdict::Allow);
+    assert!(denied(p.channel_verdict(&resolved("UCxxxxxxxxxxxxxxxxxxxxxx"))), "same handle, other channel");
+    // The label is display only.
+    assert!(denied(p.video_verdict(&ChannelInfo { handle: Some("@ted".into()), ..Default::default() })));
+    assert_eq!(p.youtube.label(id), "@ted");
+    assert_eq!(p.evaluate(&format!("https://www.youtube.com/channel/{id}"), MAIN), Verdict::Allow);
+    // Handle-only lists keep working without lookups.
+    let handles = Policy::from_json(r#"{"youtube": {"allowed_channels": ["@ted"]}}"#).expect("valid");
+    assert!(denied(handles.evaluate("https://www.youtube.com/@other", MAIN)));
+    assert_eq!(handles.evaluate("https://www.youtube.com/@TED", MAIN), Verdict::Allow);
+    // Labels must be keyed by real channel IDs.
+    assert!(Policy::from_json(r#"{"youtube": {"channel_labels": {"@ted": "x"}}}"#).is_err());
 }

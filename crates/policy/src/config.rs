@@ -43,8 +43,29 @@ pub struct YoutubePolicy {
     pub allow_recommendations: bool,
     /// YouTube Data API v3 key. Without it, channels are resolved through oEmbed,
     /// which only reports handles, so `@handle` entries are required in that mode.
+    /// Usually kept out of this file, in `youtube-api-key` next to it.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Names shown for channel-ID entries (start page, admin status), e.g.
+    /// `{"UC…": "@khanacademy"}`. Display only: never used to allow anything.
+    #[serde(default)]
+    pub channel_labels: BTreeMap<String, String>,
+}
+
+impl YoutubePolicy {
+    /// What to show for an allowed/managed entry: its label, or the entry itself.
+    pub fn label<'a>(&'a self, entry: &'a str) -> &'a str {
+        self.channel_labels.get(entry).map(String::as_str).unwrap_or(entry)
+    }
+}
+
+/// File next to the policy that holds the YouTube Data API key, so the policy
+/// itself can be shared or committed without the secret.
+pub const API_KEY_FILE: &str = "youtube-api-key";
+
+/// Format check for a YouTube Data API key (Google keys are `AIza…`, 39 chars).
+pub fn valid_api_key(key: &str) -> bool {
+    (10..=100).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,11 +171,17 @@ impl Policy {
         let yt = &mut self.youtube;
         yt.allowed_channels = normalize_channels(&yt.allowed_channels, "allowed_channels")?;
         yt.managed_channels = normalize_channels(&yt.managed_channels, "managed_channels")?;
-        if let Some(key) = &yt.api_key {
-            let ok = (10..=100).contains(&key.len())
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-            if !ok {
-                return err("youtube.api_key has an unexpected format");
+        if let Some(key) = &yt.api_key
+            && !valid_api_key(key)
+        {
+            return err("youtube.api_key has an unexpected format");
+        }
+        for (id, label) in &yt.channel_labels {
+            if !normalize_channel(id).is_ok_and(|c| c.starts_with("UC")) {
+                return err(format!("youtube.channel_labels: \"{id}\" must be a channel ID (UC…)"));
+            }
+            if label.trim().is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control) {
+                return err(format!("youtube.channel_labels[{id}] must be 1-100 printable characters"));
             }
         }
         Ok(())

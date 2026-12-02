@@ -1,5 +1,6 @@
 //! Ticker on the UI thread: counts screen time while the window is focused, and
-//! picks up edits to the policy file (the parent changes it remotely over SSH).
+//! picks up edits to the policy and API key files (the parent changes them
+//! remotely over SSH).
 
 use crate::pages::{START_URL, TIMEUP_URL};
 use crate::{nav, state, ui};
@@ -34,7 +35,12 @@ fn tick() {
     if let Some(host) = ui::active_host() {
         s.record_usage(TICK_SECS, host.as_deref());
     }
-    if s.reload_policy() {
+    let policy_changed = s.reload_policy();
+    let key_changed = s.resolver.set_api_key(s.api_key());
+    if key_changed {
+        eprintln!("YouTube API key {}", if s.resolver.has_api_key() { "updated" } else { "removed" });
+    }
+    if policy_changed || key_changed {
         apply_new_policy();
     }
     let remaining = s.remaining_secs();

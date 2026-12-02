@@ -26,8 +26,12 @@ pub enum Verdict {
     Allow,
     Deny(String),
     /// Allowed only if this video belongs to an approved channel; resolve it with
-    /// the `youtube` crate, then call [`Policy::channel_allowed`].
+    /// the `youtube` crate, then call [`Policy::video_verdict`].
     CheckVideo(String),
+    /// A channel page reached by `@handle` while the lists name channels by ID:
+    /// resolve the handle to its ID, then call [`Policy::channel_verdict`]. (A handle
+    /// can be renamed or taken over; the ID cannot.)
+    CheckChannel(String),
 }
 
 /// What is known about a video's channel after resolving it.
@@ -73,6 +77,12 @@ impl Policy {
     /// Whether the child runs a channel of their own (see `managed_channels`).
     pub fn manages_channels(&self) -> bool {
         !self.youtube.managed_channels.is_empty()
+    }
+
+    /// Some allowed/managed entries are channel IDs rather than handles.
+    fn lists_channel_ids(&self) -> bool {
+        let yt = &self.youtube;
+        yt.allowed_channels.iter().chain(&yt.managed_channels).any(|c| c.starts_with("UC"))
     }
 
     fn channel_listed(list: &[String], info: &ChannelInfo) -> bool {
@@ -183,8 +193,11 @@ impl Policy {
                 self.channel_verdict(&info)
             }
             YtRoute::Channel(ChannelRef::Handle(h)) => {
-                let info = ChannelInfo { handle: Some(h), ..Default::default() };
-                self.channel_verdict(&info)
+                let info = ChannelInfo { handle: Some(h.clone()), ..Default::default() };
+                match self.channel_verdict(&info) {
+                    Verdict::Deny(_) if self.lists_channel_ids() => Verdict::CheckChannel(h),
+                    v => v,
+                }
             }
             YtRoute::Channel(ChannelRef::Legacy(name)) => {
                 deny(format!("Old-style channel link \"{name}\" cannot be checked; use the channel's @handle."))
@@ -202,7 +215,8 @@ impl Policy {
         }
     }
 
-    fn channel_verdict(&self, info: &ChannelInfo) -> Verdict {
+    /// Verdict for a channel page once its channel is known.
+    pub fn channel_verdict(&self, info: &ChannelInfo) -> Verdict {
         if self.channel_allowed(info) {
             Verdict::Allow
         } else {

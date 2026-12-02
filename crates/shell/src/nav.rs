@@ -12,7 +12,7 @@
 //! which the channel check cannot resolve) are allowed.
 
 use crate::pages::{TIMEUP_URL, blocked_url};
-use crate::{state, tasks};
+use crate::{history, state, tasks};
 use cef::*;
 use policy::youtube_url::{ChannelRef, YtRoute, is_youtube_host, route};
 use policy::{ChannelInfo, FrameKind, STUDIO_HOST, Verdict};
@@ -49,6 +49,7 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
 
     if s.time_up() && !url.starts_with("safe:") {
         if kind == FrameKind::Main {
+            history::blocked(browser_id, url, "Screen time was up.");
             tasks::load(browser_id, None, TIMEUP_URL.to_string());
         }
         return true;
@@ -57,28 +58,49 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
     if kind == FrameKind::Sub && studio_subframe(browser, url) {
         return false;
     }
-    let verdict = match s.policy().evaluate(url, kind) {
-        Verdict::CheckVideo(id) => match s.resolver.cached(&id) {
-            Some(info) => s.policy().video_verdict(&info),
-            None => {
-                // Unknown channel: cancel now, resolve off-thread, then retry or block.
-                let frame = (kind == FrameKind::Sub).then(|| frame_id(frame));
-                spawn_video_check(browser_id, frame, url.to_string(), id);
-                return true;
-            }
-        },
-        v => v,
+    let verdict = match cached_verdict(s.policy().evaluate(url, kind)) {
+        Ok(v) => v,
+        Err(lookup) => {
+            // Unknown channel: cancel now, resolve off-thread, then retry or block.
+            let frame = (kind == FrameKind::Sub).then(|| frame_id(frame));
+            spawn_check(browser_id, frame, url.to_string(), lookup);
+            return true;
+        }
     };
     match verdict {
         Verdict::Allow => false,
         Verdict::Deny(reason) => {
             // Blocked sub-frames (ads, embeds) are just left empty.
             if kind == FrameKind::Main {
+                history::blocked(browser_id, url, &reason);
                 tasks::load(browser_id, None, blocked_url(url, &reason));
             }
             true
         }
-        Verdict::CheckVideo(_) => true,
+        Verdict::CheckVideo(_) | Verdict::CheckChannel(_) => true,
+    }
+}
+
+/// A channel lookup that must happen before a verdict is final.
+enum Lookup {
+    Video(String),
+    Channel(String),
+}
+
+/// Turn "check the channel" verdicts into a final one from the cache, or say
+/// which lookup is needed.
+fn cached_verdict(verdict: Verdict) -> Result<Verdict, Lookup> {
+    let s = state::get();
+    match verdict {
+        Verdict::CheckVideo(id) => match s.resolver.cached(&id) {
+            Some(info) => Ok(s.policy().video_verdict(&info)),
+            None => Err(Lookup::Video(id)),
+        },
+        Verdict::CheckChannel(handle) => match s.resolver.cached_channel(&handle) {
+            Some(info) => Ok(s.policy().channel_verdict(&info)),
+            None => Err(Lookup::Channel(handle)),
+        },
+        v => Ok(v),
     }
 }
 
@@ -88,33 +110,45 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
 pub fn address_changed(browser: &Browser, url: &str) {
     let s = state::get();
     let id = browser.identifier();
-    let verdict = match s.policy().evaluate(url, FrameKind::Main) {
-        Verdict::CheckVideo(video) => match s.resolver.cached(&video) {
-            Some(info) => s.policy().video_verdict(&info),
-            None => return tasks::load(id, None, url.to_string()),
-        },
-        v => v,
-    };
-    if let Verdict::Deny(reason) = verdict {
-        tasks::load(id, None, blocked_url(url, &reason));
+    match cached_verdict(s.policy().evaluate(url, FrameKind::Main)) {
+        Err(_) => tasks::load(id, None, url.to_string()),
+        Ok(Verdict::Deny(reason)) => {
+            history::blocked(id, url, &reason);
+            tasks::load(id, None, blocked_url(url, &reason));
+        }
+        // The page actually shown, including in-page changes: the history entry.
+        Ok(_) => history::visit(id, url),
     }
 }
 
-/// Resolve a video's channel on a worker thread; then load the original URL
-/// (now cached as allowed) or the blocked page.
-fn spawn_video_check(browser_id: i32, frame: Option<String>, url: String, video: String) {
+/// Resolve a video's or channel page's channel on a worker thread; then load the
+/// original URL (now cached, so it passes straight through) or the blocked page.
+/// Lookup failures block: the browser fails closed.
+fn spawn_check(browser_id: i32, frame: Option<String>, url: String, lookup: Lookup) {
     std::thread::spawn(move || {
         let s = state::get();
-        let next = match s.resolver.resolve(&video) {
-            Ok(info) => match s.policy().video_verdict(&info) {
-                Verdict::Allow => url,
-                Verdict::Deny(reason) => blocked_url(&url, &reason),
-                Verdict::CheckVideo(_) => return,
-            },
-            Err(e) => blocked_url(
-                &url,
-                &format!("Could not check which channel this video is from ({e})."),
+        let (result, what) = match &lookup {
+            Lookup::Video(id) => (
+                s.resolver.resolve(id).map(|i| s.policy().video_verdict(&i)),
+                "Could not check which channel this video is from",
             ),
+            Lookup::Channel(h) => (
+                s.resolver.resolve_channel(h).map(|i| s.policy().channel_verdict(&i)),
+                "Could not check this YouTube channel",
+            ),
+        };
+        let reason = match result {
+            Ok(Verdict::Allow) => None,
+            Ok(Verdict::Deny(reason)) => Some(reason),
+            Ok(_) => return,
+            Err(e) => Some(format!("{what} ({e}).")),
+        };
+        if let (Some(reason), None) = (&reason, &frame) {
+            history::blocked(browser_id, &url, reason);
+        }
+        let next = match reason {
+            None => url,
+            Some(reason) => blocked_url(&url, &reason),
         };
         // A blocked embed stays empty rather than showing a page in a tiny frame.
         if frame.is_some() && next.starts_with("safe:") {
@@ -140,7 +174,10 @@ fn managed_page(url: &Url) -> bool {
     let info = match route(url) {
         YtRoute::Watch(id) | YtRoute::Embed(id) => s.resolver.cached(&id),
         YtRoute::Channel(ChannelRef::Id(id)) => Some(ChannelInfo { id: Some(id), ..Default::default() }),
-        YtRoute::Channel(ChannelRef::Handle(h)) => Some(ChannelInfo { handle: Some(h), ..Default::default() }),
+        YtRoute::Channel(ChannelRef::Handle(h)) => s
+            .resolver
+            .cached_channel(&h)
+            .or(Some(ChannelInfo { handle: Some(h), ..Default::default() })),
         _ => None,
     };
     info.is_some_and(|i| s.policy().channel_managed(&i))

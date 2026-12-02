@@ -49,7 +49,9 @@ pub fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// `$XDG_DATA_HOME/safe-browser` or `~/.local/share/safe-browser`.
+/// `$XDG_DATA_HOME/safe-browser` or `~/.local/share/safe-browser`: everything the
+/// browser writes. Ours at the top (`history/`, `usage.json`), Chromium's in
+/// `browser/`. The settings are not here: they are root-owned in /etc.
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -59,7 +61,51 @@ pub fn data_dir() -> PathBuf {
     base.join("safe-browser")
 }
 
+/// Chromium's files: cookies and logins (`profile/`), caches, `chrome_debug.log`.
+pub fn browser_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser")
+}
+
+/// Our files at the top of the data folder; everything else there is Chromium's.
+const OURS: [&str; 4] = ["browser", "history", "usage.json", "usage.json.tmp"];
+
+/// Earlier versions kept Chromium's files directly in the data folder. Move them
+/// into `browser/` once, so logins are kept. Not while that browser still runs.
+pub fn move_old_browser_files(data_dir: &Path) {
+    let dest = browser_dir(data_dir);
+    if dest.exists() || !data_dir.join("profile").exists() {
+        return;
+    }
+    // Chromium's SingletonLock is a link to "hostname-pid".
+    let running = std::fs::read_link(data_dir.join("SingletonLock"))
+        .ok()
+        .and_then(|t| t.to_string_lossy().rsplit('-').next()?.parse::<u32>().ok())
+        .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
+    if running {
+        eprintln!("another Safe Browser is running; its files move to {} next time", dest.display());
+        return;
+    }
+    let moved = std::fs::create_dir(&dest).and_then(|()| {
+        for entry in std::fs::read_dir(data_dir)?.flatten() {
+            let name = entry.file_name();
+            if !OURS.iter().any(|o| name == *o) {
+                std::fs::rename(entry.path(), dest.join(&name))?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = moved {
+        eprintln!("could not move the old browser files into {}: {e}", dest.display());
+    }
+}
+
 fn policy_candidates() -> Vec<PathBuf> {
+    // Debug builds only: `SAFE_BROWSER_DEV_POLICY` points at a test policy, so
+    // tests don't touch the policy a running development browser is using.
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("SAFE_BROWSER_DEV_POLICY") {
+        return vec![PathBuf::from(p)];
+    }
     let mut candidates = vec![PathBuf::from(SYSTEM_POLICY)];
     if cfg!(debug_assertions) {
         candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/policy.json"));
@@ -84,6 +130,19 @@ pub fn load_policy() -> Active {
     }
 }
 
+/// The YouTube API key: `youtube.api_key` in the policy, else the key file next
+/// to the policy, else `$YOUTUBE_API_KEY`. Malformed keys are ignored.
+pub fn api_key_for(active: &Active) -> Option<String> {
+    let valid = |k: String| Some(k.trim().to_string()).filter(|k| policy::valid_api_key(k));
+    if let Some(k) = active.policy.youtube.api_key.clone() {
+        return Some(k);
+    }
+    let dir = active.stamp.as_ref().and_then(|s| s.0.parent());
+    dir.and_then(|d| std::fs::read_to_string(d.join(policy::API_KEY_FILE)).ok())
+        .and_then(valid)
+        .or_else(|| std::env::var("YOUTUBE_API_KEY").ok().and_then(valid))
+}
+
 fn usage_path(dir: &Path) -> PathBuf {
     dir.join("usage.json")
 }
@@ -98,6 +157,10 @@ pub fn load_usage(dir: &Path) -> Usage {
 impl Shared {
     pub fn policy(&self) -> Arc<Policy> {
         self.active.read().unwrap_or_else(|p| p.into_inner()).policy.clone()
+    }
+
+    pub fn api_key(&self) -> Option<String> {
+        api_key_for(&self.active.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn policy_error(&self) -> Option<String> {

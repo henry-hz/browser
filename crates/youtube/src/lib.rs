@@ -4,13 +4,17 @@
 //! handle, so both ID and `@handle` allowlist entries work).
 //! Without a key: the public oEmbed endpoint, which only exposes the handle.
 //!
+//! Channel pages reached by `@handle` are resolved to their ID with the Data API
+//! (`channels?forHandle=`), so allowlists can name channels by ID, which, unlike
+//! a handle, can't be renamed or taken over.
+//!
 //! Lookups are blocking; call them off the UI thread. Successful results are cached;
 //! failures are not, so the caller decides (the browser fails closed).
 
 use policy::{ChannelInfo, youtube_url::is_video_id};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -33,12 +37,28 @@ fn fail<T>(msg: impl Into<String>) -> Result<T, ResolveError> {
     Err(ResolveError(msg.into()))
 }
 
+type Cache = Mutex<HashMap<String, (ChannelInfo, Instant)>>;
+
 pub struct Resolver {
-    api_key: Option<String>,
+    /// Replaceable while running (the parent can add or change the key remotely).
+    api_key: RwLock<Option<String>>,
     agent: ureq::Agent,
-    videos: Mutex<HashMap<String, (ChannelInfo, Instant)>>,
+    videos: Cache,
+    /// `@handle` or `UC…` → channel, for channel pages and the admin tool.
+    channels: Cache,
     /// channel ID → handle, so the second Data API call happens once per channel.
     handles: Mutex<HashMap<String, Option<String>>>,
+}
+
+fn cache_get(cache: &Cache, key: &str) -> Option<ChannelInfo> {
+    let cache = cache.lock().ok()?;
+    cache.get(key).filter(|(_, at)| at.elapsed() < CACHE_TTL).map(|(info, _)| info.clone())
+}
+
+fn cache_put(cache: &Cache, key: &str, info: &ChannelInfo) {
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key.to_string(), (info.clone(), Instant::now()));
+    }
 }
 
 impl Resolver {
@@ -47,24 +67,69 @@ impl Resolver {
             .timeout_global(Some(HTTP_TIMEOUT))
             .build();
         Resolver {
-            api_key,
+            api_key: RwLock::new(api_key),
             agent: config.into(),
             videos: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
         }
     }
 
+    fn key(&self) -> Option<String> {
+        self.api_key.read().ok()?.clone()
+    }
+
     pub fn has_api_key(&self) -> bool {
-        self.api_key.is_some()
+        self.key().is_some()
+    }
+
+    /// Use a new key (or none). Cached lookups are dropped, because results made
+    /// without a key lack channel IDs. Returns `true` if the key changed.
+    pub fn set_api_key(&self, key: Option<String>) -> bool {
+        let Ok(mut current) = self.api_key.write() else { return false };
+        if *current == key {
+            return false;
+        }
+        *current = key;
+        for cache in [&self.videos, &self.channels] {
+            if let Ok(mut c) = cache.lock() {
+                c.clear();
+            }
+        }
+        if let Ok(mut h) = self.handles.lock() {
+            h.clear();
+        }
+        true
     }
 
     /// Cached result only — never touches the network. Safe on the UI thread.
     pub fn cached(&self, video_id: &str) -> Option<ChannelInfo> {
-        let cache = self.videos.lock().ok()?;
-        cache
-            .get(video_id)
-            .filter(|(_, at)| at.elapsed() < CACHE_TTL)
-            .map(|(info, _)| info.clone())
+        cache_get(&self.videos, video_id)
+    }
+
+    /// Cached channel lookup (`@handle` or `UC…`) only. Safe on the UI thread.
+    pub fn cached_channel(&self, handle_or_id: &str) -> Option<ChannelInfo> {
+        cache_get(&self.channels, handle_or_id)
+    }
+
+    /// The channel behind an `@handle` or `UC…` ID: ID, handle and title.
+    /// Needs an API key (oEmbed has no channel lookup).
+    pub fn resolve_channel(&self, handle_or_id: &str) -> Result<ChannelInfo, ResolveError> {
+        if let Some(hit) = self.cached_channel(handle_or_id) {
+            return Ok(hit);
+        }
+        let Some(key) = self.key() else {
+            return fail("checking a channel by its @handle needs a YouTube API key");
+        };
+        let by = if handle_or_id.starts_with('@') { "forHandle" } else { "id" };
+        let url = Url::parse_with_params(
+            &format!("{API}/channels"),
+            [("part", "snippet"), (by, handle_or_id), ("key", key.as_str())],
+        )
+        .map_err(|e| ResolveError(e.to_string()))?;
+        let info = parse_channels_response(&self.get_json(&url)?)?;
+        cache_put(&self.channels, handle_or_id, &info);
+        Ok(info)
     }
 
     pub fn resolve(&self, video_id: &str) -> Result<ChannelInfo, ResolveError> {
@@ -74,13 +139,11 @@ impl Resolver {
         if let Some(hit) = self.cached(video_id) {
             return Ok(hit);
         }
-        let info = match &self.api_key {
-            Some(key) => self.resolve_with_api(video_id, key)?,
+        let info = match self.key() {
+            Some(key) => self.resolve_with_api(video_id, &key)?,
             None => self.resolve_with_oembed(video_id)?,
         };
-        if let Ok(mut cache) = self.videos.lock() {
-            cache.insert(video_id.to_string(), (info.clone(), Instant::now()));
-        }
+        cache_put(&self.videos, video_id, &info);
         Ok(info)
     }
 
@@ -88,7 +151,8 @@ impl Resolver {
         self.agent
             .get(url.as_str())
             .call()
-            .map_err(|e| ResolveError(format!("request failed: {e}")))?
+            // The error text never includes the URL, which carries the key.
+            .map_err(|e| ResolveError(format!("request failed: {}", describe(&e))))?
             .body_mut()
             .read_json::<Value>()
             .map_err(|e| ResolveError(format!("bad response: {e}")))
@@ -144,6 +208,30 @@ pub fn parse_videos_response(v: &Value) -> Result<ChannelInfo, ResolveError> {
         id: Some(id.to_string()),
         handle: None,
         title: snippet["channelTitle"].as_str().map(str::to_string),
+    })
+}
+
+/// Short reason for a failed request, e.g. a rejected key (HTTP 400/403).
+fn describe(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(400 | 403) => "YouTube refused the request (is the API key valid and the \
+            YouTube Data API v3 enabled for it?)"
+            .into(),
+        ureq::Error::StatusCode(code) => format!("YouTube answered HTTP {code}"),
+        other => other.to_string(),
+    }
+}
+
+/// `channels?part=snippet` (by `forHandle` or `id`) → ID, handle and title.
+pub fn parse_channels_response(v: &Value) -> Result<ChannelInfo, ResolveError> {
+    let item = &v["items"][0];
+    let Some(id) = item["id"].as_str().filter(|id| id.starts_with("UC")) else {
+        return fail("channel not found");
+    };
+    Ok(ChannelInfo {
+        id: Some(id.to_string()),
+        handle: parse_channels_handle(v),
+        title: item["snippet"]["title"].as_str().map(str::to_string),
     })
 }
 
