@@ -1,0 +1,345 @@
+#!/bin/bash
+# nextdns-lock — every DNS lookup on this machine goes through NextDNS, encrypted,
+# and the locked users (not admins) cannot turn it off or go around it.
+#
+#   sudo bin/nextdns-lock install    apply (safe to run again: only what changed is redone)
+#   bin/nextdns-lock status          what is in place, plus a live test (more with sudo)
+#   bin/nextdns-lock show            print the files it writes, without writing them
+#   sudo bin/nextdns-lock remove     undo everything
+#
+# Settings (environment, or edit the defaults below):
+#   NEXTDNS_PROFILE=73984a   LOCKED_USERS="yossi"
+#
+# The layers, all root-owned, so a standard user cannot change any of them:
+#  1. systemd-resolved sends every lookup to the NextDNS profile over TLS (DoT, port
+#     853), with no fallback to other servers.
+#  2. NetworkManager stops passing on the DNS servers each network offers
+#     (dns=none, systemd-resolved=false).
+#  3. Firewall (its own nftables table, loaded at boot before the network): only
+#     systemd-resolved may send DNS (53, 853 over TCP and UDP), and only to NextDNS
+#     (plus Tailscale's 100.100.100.100 for tailnet names). This applies to every
+#     account. The locked users also cannot reach well-known public DNS/DoH servers
+#     on any port, or use QUIC (UDP 443; browsers fall back to TCP).
+#  4. polkit: the locked users cannot change DNS (resolved) or system-wide
+#     NetworkManager settings. They can still join Wi-Fi networks: with layers 2 and
+#     3 a network's or VPN's DNS servers are ignored.
+#
+# Also do these in the NextDNS dashboard (my.nextdns.io, profile below):
+#   - Parental Control → turn on "Block Bypass Methods" (VPNs, proxies, Tor, DoH).
+#   - Denylist → add dns.nextdns.io (stops DoH to NextDNS with another profile;
+#     this machine reaches NextDNS by IP and does not need that name).
+#
+# Still open after all of this: DNS over HTTPS (port 443) to a server that is not
+# on the list below, from a program the user writes or downloads. Closing that
+# would need a web proxy with an allowlist.
+set -euo pipefail
+
+PROFILE="${NEXTDNS_PROFILE:-73984a}"
+LOCKED_USERS="${LOCKED_USERS:-yossi}"
+
+RESOLVED_CONF=/etc/systemd/resolved.conf.d/99-nextdns-lock.conf
+NM_CONF=/etc/NetworkManager/conf.d/99-nextdns-lock.conf
+NFT_FILE=/etc/nextdns-lock/firewall.nft
+UNIT_NAME=nextdns-lock-firewall.service
+UNIT_FILE=/etc/systemd/system/$UNIT_NAME
+POLKIT_RULE=/etc/polkit-1/rules.d/00-nextdns-lock.rules
+TABLE=nextdns_lock
+
+NEXTDNS_V4="45.90.28.0, 45.90.30.0"
+NEXTDNS_V6="2a07:a8c0::, 2a07:a8c1::"
+TAILSCALE_V4="100.100.100.100"
+TAILSCALE_V6="fd7a:115c:a1e0::53"
+# Public resolvers that also answer DNS over HTTPS/TLS/QUIC by IP. Blocked for the
+# locked users on every port (a hand-written DoH client needs no DNS to reach them).
+DOH_V4="8.8.8.8, 8.8.4.4,
+  1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2, 1.1.1.3, 1.0.0.3, 104.16.248.249, 104.16.249.249,
+  9.9.9.0/24, 149.112.112.0/24,
+  208.67.216.0/21,
+  94.140.14.0/23,
+  76.76.2.0/24, 76.76.10.0/24,
+  185.228.168.0/23,
+  194.242.2.0/24,
+  185.222.222.222, 45.11.45.11,
+  45.90.28.0/24, 45.90.30.0/24"
+DOH_V6="2001:4860:4860::8888, 2001:4860:4860::8844, 2001:4860:4860::6464, 2001:4860:4860::64,
+  2606:4700:4700::/48,
+  2620:fe::/48,
+  2620:119:35::/48, 2620:119:53::/48,
+  2a10:50c0::/32,
+  2606:1a40::/32,
+  2a0d:2a00::/32,
+  2a07:e340::/32,
+  2a07:a8c0::/31"
+
+die() { echo "nextdns-lock: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"; }
+uid_of() { id -u "$1" 2>/dev/null || die "user $1 does not exist"; }
+
+check_settings() {
+  [[ $PROFILE =~ ^[0-9a-f]{6}$ ]] || die "NEXTDNS_PROFILE '$PROFILE' is not a NextDNS ID (6 hex characters)"
+  local u
+  for u in $LOCKED_USERS; do
+    [[ $(uid_of "$u") -ne 0 ]] || die "never lock root"
+    if id -nG "$u" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|adm|docker|lxd|libvirt|netdev'; then
+      echo "warning: $u is in an admin-like group ($(id -nG "$u")); remove it or none of this holds" >&2
+    fi
+  done
+}
+
+# ---- the files -------------------------------------------------------------------
+
+resolved_conf() {
+  local h="$PROFILE.dns.nextdns.io"
+  cat <<EOF
+# nextdns-lock: every lookup goes to NextDNS profile $PROFILE over TLS, with no
+# fallback to other servers. Written by bin/nextdns-lock; run it again to change.
+[Resolve]
+DNS=
+DNS=45.90.28.0#$h
+DNS=2a07:a8c0::#$h
+DNS=45.90.30.0#$h
+DNS=2a07:a8c1::#$h
+DNSOverTLS=yes
+Domains=
+Domains=~.
+FallbackDNS=
+EOF
+}
+
+nm_conf() {
+  cat <<'EOF'
+# nextdns-lock: ignore the DNS servers networks and VPNs offer; systemd-resolved
+# uses only its own (NextDNS). Written by bin/nextdns-lock.
+# dns=none alone only leaves resolv.conf alone: NetworkManager still hands each
+# network's servers to systemd-resolved unless systemd-resolved=false.
+[main]
+dns=none
+systemd-resolved=false
+EOF
+}
+
+nft_rules() {
+  local resolve_uid uids="" u
+  resolve_uid=$(uid_of systemd-resolve)
+  for u in $LOCKED_USERS; do uids+="${uids:+, }$(uid_of "$u")"; done
+  cat <<EOF
+#!/usr/sbin/nft -f
+# nextdns-lock: only systemd-resolved may send DNS, and only to NextDNS.
+# Written by bin/nextdns-lock. Replaces only its own table, never other rules.
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+	set nextdns_v4 { type ipv4_addr; elements = { $NEXTDNS_V4 } }
+	set nextdns_v6 { type ipv6_addr; elements = { $NEXTDNS_V6 } }
+	set doh_v4 { type ipv4_addr; flags interval; auto-merge; elements = { $DOH_V4 } }
+	set doh_v6 { type ipv6_addr; flags interval; auto-merge; elements = { $DOH_V6 } }
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname "lo" accept
+
+		# systemd-resolved: DNS over TLS to NextDNS, and tailnet names via Tailscale
+		meta skuid $resolve_uid tcp dport 853 ip daddr @nextdns_v4 accept
+		meta skuid $resolve_uid tcp dport 853 ip6 daddr @nextdns_v6 accept
+		meta skuid $resolve_uid meta l4proto { tcp, udp } th dport 53 ip daddr $TAILSCALE_V4 accept
+		meta skuid $resolve_uid meta l4proto { tcp, udp } th dport 53 ip6 daddr $TAILSCALE_V6 accept
+
+		# everything else: no plain DNS, DNS over TLS or DNS over QUIC, anywhere
+		meta l4proto { tcp, udp } th dport { 53, 853 } counter reject
+EOF
+  if [[ -n $uids ]]; then
+    cat <<EOF
+
+		# locked users ($LOCKED_USERS): no public DNS/DoH servers, no QUIC
+		meta skuid { $uids } ip daddr @doh_v4 counter reject
+		meta skuid { $uids } ip6 daddr @doh_v6 counter reject
+		meta skuid { $uids } udp dport 443 counter reject
+EOF
+  fi
+  printf '\t}\n}\n'
+}
+
+unit_file() {
+  cat <<EOF
+# nextdns-lock: load the DNS firewall at boot, before any network comes up.
+[Unit]
+Description=nextdns-lock: DNS only through NextDNS
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f $NFT_FILE
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+polkit_rule() {
+  local list="" u
+  for u in $LOCKED_USERS; do list+="${list:+, }\"$u\""; done
+  cat <<EOF
+// nextdns-lock: these users cannot change DNS or system-wide network settings.
+// Written by bin/nextdns-lock. Runs before the other rules (00-).
+polkit.addRule(function(action, subject) {
+    var locked = [ $list ];
+    if (locked.indexOf(subject.user) < 0) return polkit.Result.NOT_HANDLED;
+    var id = action.id;
+    if (id.indexOf("org.freedesktop.resolve1.") == 0 ||
+        id.indexOf("org.freedesktop.network1.") == 0 ||
+        id.indexOf("org.freedesktop.NetworkManager.checkpoint") == 0 ||
+        id == "org.freedesktop.NetworkManager.settings.modify.system" ||
+        id == "org.freedesktop.NetworkManager.settings.modify.global-dns" ||
+        id == "org.freedesktop.NetworkManager.settings.modify.hostname" ||
+        id == "org.freedesktop.NetworkManager.reload") {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+EOF
+}
+
+# put FILE MODE < content — write only when different; true when it changed.
+put() {
+  local f=$1 mode=$2 tmp
+  install -d -m 755 "$(dirname "$f")"
+  tmp=$(mktemp "$f.XXXXXX")  # no .conf/.rules ending: never read half-written
+  cat > "$tmp"
+  if [[ -f $f ]] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 1; fi
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$f"
+  echo "  wrote $f"
+}
+
+# Drop the DNS servers NetworkManager handed to systemd-resolved before dns=none.
+# Links NetworkManager does not run (Tailscale, lo) keep theirs.
+revert_nm_links() {
+  local dev type state
+  while IFS=: read -r dev type state; do
+    [[ $state == *externally* || $state == unmanaged ]] && continue
+    [[ $type == loopback || $type == tun || $type == wireguard ]] && continue
+    [[ -e /sys/class/net/$dev ]] || continue
+    resolvectl revert "$dev" 2>/dev/null || true
+  done < <(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | sed 's/\\:/_/g')
+}
+
+# ---- commands ----------------------------------------------------------------------
+
+install_lock() {
+  need_root install
+  check_settings
+  command -v nft >/dev/null || die "nftables is missing: apt install nftables"
+  systemctl is-active -q systemd-resolved || die "systemd-resolved is not running"
+  local rules
+  rules=$(nft_rules)
+  nft -c -f /dev/stdin <<<"$rules" || die "the firewall rules did not pass nft's check; nothing changed"
+
+  echo "Locking DNS to NextDNS profile $PROFILE (locked users: ${LOCKED_USERS:-none})"
+  local c_resolved=0 c_nm=0 c_fw=0
+  resolved_conf | put "$RESOLVED_CONF" 644 && c_resolved=1
+  if [[ $(readlink /etc/resolv.conf) != ../run/systemd/resolve/stub-resolv.conf ]]; then
+    ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+    echo "  /etc/resolv.conf → systemd-resolved"
+  fi
+  if [[ -d /etc/NetworkManager ]]; then
+    nm_conf | put "$NM_CONF" 644 && c_nm=1
+  fi
+  printf '%s\n' "$rules" | put "$NFT_FILE" 644 && c_fw=1
+  unit_file | put "$UNIT_FILE" 644 && c_fw=1
+  if [[ -d /etc/polkit-1/rules.d ]]; then
+    polkit_rule | put "$POLKIT_RULE" 644 || true  # polkitd re-reads the folder itself
+  fi
+
+  systemctl daemon-reload
+  # Order: resolver first, then stop NM's servers, then the firewall.
+  if ((c_resolved)); then systemctl reload-or-restart systemd-resolved; fi
+  if ((c_nm)); then
+    systemctl restart NetworkManager
+    sleep 2
+    revert_nm_links
+  fi
+  systemctl enable -q "$UNIT_NAME"
+  if ((c_fw)) || ! nft list table inet "$TABLE" >/dev/null 2>&1; then
+    systemctl restart "$UNIT_NAME"
+  fi
+  resolvectl flush-caches 2>/dev/null || true
+  echo "Done."
+  echo
+  status
+}
+
+remove_lock() {
+  need_root remove
+  systemctl disable -q --now "$UNIT_NAME" 2>/dev/null || true
+  nft delete table inet "$TABLE" 2>/dev/null || true
+  rm -f "$UNIT_FILE" "$NFT_FILE" "$RESOLVED_CONF" "$NM_CONF" "$POLKIT_RULE"
+  rmdir /etc/nextdns-lock 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl reload-or-restart systemd-resolved
+  systemctl restart NetworkManager 2>/dev/null || true
+  echo "nextdns-lock removed: DNS is back to what each network offers."
+}
+
+ok()  { printf '  \e[32mok\e[0m    %s\n' "$*"; }
+bad() { printf '  \e[31mNO\e[0m    %s\n' "$*"; }
+skip(){ printf '  --    %s\n' "$*"; }
+
+status() {
+  echo "nextdns-lock status (profile $PROFILE, locked users: ${LOCKED_USERS:-none})"
+  [[ -f $RESOLVED_CONF ]] && ok "resolver set to NextDNS ($RESOLVED_CONF)" || bad "resolver not set ($RESOLVED_CONF missing)"
+  # resolvectl wraps long server lists onto indented lines: join them first.
+  local dns; dns=$( { resolvectl dns 2>/dev/null || true; } \
+    | awk '/^[^ \t]/ { if (l != "") print l; l = $0; next } { gsub(/^[ \t]+/, ""); l = l " " $0 } END { if (l != "") print l }')
+  local g; g=$(sed -n 's/^Global: *//p' <<<"$dns")
+  [[ $g == *"$PROFILE.dns.nextdns.io"* ]] && ok "systemd-resolved global servers: NextDNS" || bad "systemd-resolved global servers: ${g:-none}"
+  { resolvectl status 2>/dev/null || true; } | sed -n '/^Global/,/^$/p' | grep -q '+DNSOverTLS' \
+    && ok "DNS over TLS: on, no fallback" || bad "DNS over TLS is off"
+  local others; others=$(grep '^Link' <<<"$dns" | grep -vE '\): *$' | grep -v tailscale || true)
+  [[ -z $others ]] && ok "no network adds its own DNS servers" || bad "links with their own DNS servers: $(echo "$others" | tr '\n' ' ')"
+  [[ -f $NM_CONF ]] && ok "NetworkManager ignores network DNS ($NM_CONF)" || bad "NetworkManager still passes on network DNS"
+  systemctl is-enabled -q "$UNIT_NAME" 2>/dev/null && systemctl is-active -q "$UNIT_NAME" \
+    && ok "firewall loaded and enabled at boot ($UNIT_NAME)" || bad "firewall not loaded/enabled ($UNIT_NAME)"
+  if [[ $EUID -eq 0 ]]; then
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then
+      ok "firewall table inet $TABLE present; blocked so far:"
+      nft list table inet "$TABLE" | sed -n 's/^\s*\(.*\) counter packets \([0-9]*\).*/          \2 packets  ← \1/p'
+    else bad "firewall table inet $TABLE missing"; fi
+    [[ -f $POLKIT_RULE ]] && ok "locked users cannot change network/DNS settings ($POLKIT_RULE)" || bad "polkit rule missing ($POLKIT_RULE)"
+  else
+    skip "firewall table and polkit rule: run with sudo to check"
+  fi
+  # Live: what NextDNS sees, and that going around it fails.
+  local t
+  if t=$(python3 -I -c 'import json,urllib.request as u
+import secrets
+d=json.load(u.urlopen("https://%s.test.nextdns.io/"%secrets.token_hex(10),timeout=8))
+print(d.get("status","-"),d.get("protocol","-"))' 2>/dev/null); then
+    # NextDNS reports a fingerprint, not the profile ID; the profile is the one in the
+    # resolver's server name, checked above.
+    read -r s p <<<"$t"
+    [[ $s == ok && $p == DOT ]] && ok "test.nextdns.io: this machine uses NextDNS, protocol $p" \
+      || bad "test.nextdns.io says: ${t:-nothing}"
+  else bad "test.nextdns.io unreachable (no DNS?)"; fi
+  if command -v dig >/dev/null; then
+    if dig +time=2 +tries=1 +short @1.1.1.1 example.com >/dev/null 2>&1 \
+       && [[ -n $(dig +time=2 +tries=1 +short @1.1.1.1 example.com 2>/dev/null) ]]; then
+      bad "plain DNS to 1.1.1.1 still works (bypass possible)"
+    else ok "plain DNS to 1.1.1.1 is blocked"; fi
+  fi
+}
+
+case "${1:-help}" in
+  install) install_lock ;;
+  remove)  remove_lock ;;
+  status)  status ;;
+  show)
+    check_settings
+    for f in resolved_conf:$RESOLVED_CONF nm_conf:$NM_CONF nft_rules:$NFT_FILE unit_file:$UNIT_FILE polkit_rule:$POLKIT_RULE; do
+      printf '\n===== %s\n' "${f#*:}"; "${f%%:*}"
+    done ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; [[ ${1:-help} == help ]] ;;
+esac
