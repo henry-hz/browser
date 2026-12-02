@@ -4,10 +4,12 @@
 //! browser. Anything that does not validate is rejected as a whole; the shell then
 //! falls back to [`Policy::lockdown`] (deny everything) rather than guessing.
 
-use serde::Deserialize;
+use crate::sites::{Engine, SITES_DIR, SiteSet, site_data};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -19,7 +21,7 @@ pub enum DefaultPolicy {
     Allow,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct YoutubePolicy {
     /// Channel IDs (`UC` + 22 chars) or handles (`@name`).
@@ -94,6 +96,13 @@ pub struct Policy {
     /// local date, `YYYY-MM-DD`. Lets a parent grant time for today only.
     #[serde(default)]
     pub extra_minutes: BTreeMap<String, i32>,
+    /// Settings for sites whose site file keeps them here (flags and lists, by
+    /// site name). YouTube's are in `youtube`.
+    #[serde(default)]
+    pub sites: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// The site files and this policy's settings for them (see `crate::sites`).
+    #[serde(skip)]
+    pub engine: Engine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +123,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, PolicyError> {
 impl Policy {
     /// Deny-everything policy used when the real policy is missing or invalid.
     pub fn lockdown() -> Self {
-        Policy {
+        let mut p = Policy {
             default_policy: DefaultPolicy::Deny,
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
@@ -124,7 +133,15 @@ impl Policy {
             extensions: false,
             daily_limit_minutes: None,
             extra_minutes: BTreeMap::new(),
+            sites: BTreeMap::new(),
+            engine: Engine::default(),
+        };
+        // Built-in site files with default settings; with none, every host is
+        // decided by the (empty) website lists, so everything is still denied.
+        if let Ok(set) = SiteSet::builtin() {
+            let _ = p.attach_sites(set);
         }
+        p
     }
 
     /// Minutes allowed on `date` (`YYYY-MM-DD`): the daily limit plus that day's
@@ -135,17 +152,41 @@ impl Policy {
         Some((base + extra).max(0) as u32)
     }
 
+    /// The policy file plus the site files in `sites/` next to it.
     pub fn load(path: &Path) -> Result<Self, PolicyError> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| PolicyError(format!("cannot read {}: {e}", path.display())))?;
-        Self::from_json(&text)
+        Self::from_json_at(&text, path)
     }
 
+    /// `text` as if it were the file at `path` (site files from `sites/` next to it).
+    pub fn from_json_at(text: &str, path: &Path) -> Result<Self, PolicyError> {
+        let dir = path.parent().map(|d| d.join(SITES_DIR));
+        Self::parse(text, Arc::new(SiteSet::load(dir.as_deref())?))
+    }
+
+    /// With the built-in site files only.
     pub fn from_json(text: &str) -> Result<Self, PolicyError> {
+        Self::parse(text, SiteSet::builtin()?)
+    }
+
+    pub fn parse(text: &str, sites: Arc<SiteSet>) -> Result<Self, PolicyError> {
         let mut p: Policy = serde_json::from_str(text)
             .map_err(|e| PolicyError(format!("invalid policy JSON: {e}")))?;
         p.normalize_and_validate()?;
+        p.attach_sites(sites)?;
         Ok(p)
+    }
+
+    fn attach_sites(&mut self, set: Arc<SiteSet>) -> Result<(), PolicyError> {
+        for name in self.sites.keys() {
+            if !set.sites.iter().any(|s| &s.name == name && s.settings.is_none()) {
+                return err(format!("sites: there is no site file for \"{name}\""));
+            }
+        }
+        let data = set.sites.iter().map(|s| site_data(s, self)).collect::<Result<_, _>>()?;
+        self.engine = Engine { set, data };
+        Ok(())
     }
 
     fn normalize_and_validate(&mut self) -> Result<(), PolicyError> {

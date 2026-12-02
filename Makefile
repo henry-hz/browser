@@ -93,6 +93,17 @@ DEVELOPMENT (this machine)
   make test                             run all tests
   make check                            clippy lints
 
+SITE FILES (when a site changes its pages)
+  How YouTube works is described in config/sites/youtube.yaml: its page types,
+  the rules for each, the lookups and what to hide. When YouTube changes, edit
+  that file, not the program. Any other site can get a file the same way.
+  make site-check                       check config/sites/*.yaml: their test cases
+                                        against the rules, then the real pages in a
+                                        hidden browser (needs xvfb-run and internet)
+  The files are built in. To change one on Yossi's machine without a new build,
+  copy it to $(ETC)/sites/ there (root-owned); it replaces the built-in one
+  within 15 seconds. A file that does not pass the checks is not used.
+
 PUT IT ON YOSSI'S MACHINE (once, and again after every update)
   1. On his machine: create his account WITHOUT admin rights, enable SSH for
      yours, and make sure `make` exists there:  sudo apt install make
@@ -128,7 +139,7 @@ export HELP
 
 .PHONY: help run build test check admin dist install uninstall deploy remote clean \
 	status show edit log log-html allow block remove-site channel-add channel-own channel-remove channel-ids \
-	addtime limit apikey
+	addtime limit apikey site-check
 
 help:
 	@echo "$$HELP"
@@ -147,6 +158,14 @@ test:
 
 check:
 	cargo clippy --workspace --all-targets
+
+# The debug browser checks config/sites/*.yaml, in a hidden display, with its own
+# test data folder (your browsing data and policy are not touched).
+site-check:
+	cargo run -q -p bundle
+	rm -rf target/site-check
+	XDG_DATA_HOME=$(CURDIR)/target/site-check SAFE_BROWSER_SITE_CHECK=1 \
+		xvfb-run -a -s "-screen 0 1280x900x24" target/bundle/safe-browser 2>/dev/null
 
 # Any admin command: make admin ARGS="status" [HOST=…]
 admin:
@@ -219,6 +238,8 @@ addtime limit:
 
 # Release builds read only $(ETC)/policy.json (never config/policy.json).
 dist:
+	# The site files are built in: never package a broken one.
+	cargo test -q -p policy --test sites
 	cargo run -q -p bundle -- --release
 	cargo build -q --release -p safe-browser-admin
 	rm -rf $(DIST)

@@ -98,8 +98,14 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
             ui::browser_created();
+            #[cfg(debug_assertions)]
+            if let Some(b) = browser {
+                crate::sitecheck::browser_created(b.identifier());
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = browser;
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
@@ -128,6 +134,24 @@ wrap_display_handler! {
             let url = url.to_string();
             ui::address_changed(browser, &url);
             nav::address_changed(browser, &url);
+        }
+
+        /// Debug builds: `make site-check` reads its page probe from the console.
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            #[cfg(debug_assertions)]
+            if message.is_some_and(|m| crate::sitecheck::console(&m.to_string())) {
+                return 1;
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = message;
+            0
         }
 
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
@@ -159,6 +183,10 @@ wrap_load_handler! {
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
             if let Some(frame) = frame {
                 nav::load_end(frame);
+                #[cfg(debug_assertions)]
+                if frame.is_main() != 0 {
+                    crate::sitecheck::load_end(&CefString::from(&frame.url()).to_string());
+                }
             }
         }
     }

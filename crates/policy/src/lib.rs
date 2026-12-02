@@ -4,6 +4,7 @@
 mod config;
 mod decide;
 pub mod history;
+pub mod sites;
 mod usage;
 pub mod youtube_url;
 
@@ -11,6 +12,6 @@ pub use config::{
     API_KEY_FILE, DefaultPolicy, Policy, PolicyError, YoutubePolicy, normalize_channel, normalize_domain, valid_api_key,
 };
 pub use decide::{
-    ChannelInfo, FrameKind, GOOGLE_SIGNIN_HOST, INTERNAL_PAGES, INTERNAL_SCHEME, STUDIO_HOST, Verdict,
+    ChannelInfo, FrameKind, GOOGLE_SIGNIN_HOST, INTERNAL_PAGES, INTERNAL_SCHEME, STUDIO_HOST, Tweaks, Verdict,
 };
 pub use usage::Usage;

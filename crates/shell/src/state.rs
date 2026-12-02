@@ -36,13 +36,27 @@ pub struct Active {
     pub stamp: Option<Stamp>,
 }
 
-/// Path, inode, size and modification time: an edit or an atomic replace changes it.
+/// The policy file and the site files next to it (`sites/*.yaml`), each by path,
+/// inode, size and modification time: an edit, an atomic replace, a new or a
+/// deleted file changes it.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Stamp(PathBuf, u64, u64, i64, i64);
+pub struct Stamp {
+    pub path: PathBuf,
+    files: Vec<(PathBuf, u64, u64, i64, i64)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(PathBuf, u64, u64, i64, i64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
 
 fn stamp(path: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some(Stamp(path.to_path_buf(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+    let mut files = vec![file_stamp(path)?];
+    let sites = path.with_file_name(policy::sites::SITES_DIR);
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&sites).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    names.sort();
+    files.extend(names.iter().filter_map(|p| file_stamp(p)));
+    Some(Stamp { path: path.to_path_buf(), files })
 }
 
 pub fn today() -> String {
@@ -137,7 +151,7 @@ pub fn api_key_for(active: &Active) -> Option<String> {
     if let Some(k) = active.policy.youtube.api_key.clone() {
         return Some(k);
     }
-    let dir = active.stamp.as_ref().and_then(|s| s.0.parent());
+    let dir = active.stamp.as_ref().and_then(|s| s.path.parent());
     dir.and_then(|d| std::fs::read_to_string(d.join(policy::API_KEY_FILE)).ok())
         .and_then(valid)
         .or_else(|| std::env::var("YOUTUBE_API_KEY").ok().and_then(valid))
@@ -172,6 +186,11 @@ impl Shared {
     /// stay (a typo must neither open everything nor lock the child out), unless the
     /// browser is already in lockdown, where the error shown is updated.
     pub fn reload_policy(&self) -> bool {
+        // `make site-check` sets its own test policies.
+        #[cfg(debug_assertions)]
+        if crate::sitecheck::active() {
+            return false;
+        }
         let fresh = load_policy();
         let mut active = self.active.write().unwrap_or_else(|p| p.into_inner());
         if fresh.stamp.is_none() || fresh.stamp == active.stamp {

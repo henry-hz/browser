@@ -9,3 +9,6 @@ description = "Parental-control policy: config validation, URL rules, YouTube ro
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
+# Site files (config/sites/*.yaml). serde_norway is the maintained fork of serde_yaml.
+serde_norway = "0.9"
+regex = "1"

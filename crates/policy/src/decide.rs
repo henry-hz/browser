@@ -1,8 +1,10 @@
 //! The navigation decision: given a URL, allow it, deny it, or ask the caller to
-//! resolve a YouTube video's channel first.
+//! look something up first. Hosts covered by a site file (see `crate::sites`)
+//! are decided by its rules; all others by the website lists.
 
 use crate::config::{DefaultPolicy, Policy};
-use crate::youtube_url::{ChannelRef, YtRoute, is_youtube_host, route};
+use crate::sites::expr::{Builtin, Env};
+use crate::sites::{Action, Provider, RouteMatch, Site, SiteData, host_in, render};
 use url::Url;
 
 /// Internal pages served by the browser itself (`safe://<page>`).
@@ -13,7 +15,6 @@ pub const INTERNAL_PAGES: [&str; 3] = ["start", "blocked", "timeup"];
 /// and running the channel in YouTube Studio.
 pub const GOOGLE_SIGNIN_HOST: &str = "accounts.google.com";
 pub const STUDIO_HOST: &str = "studio.youtube.com";
-const YOUTUBE_ACCOUNT_HOST: &str = "accounts.youtube.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
@@ -48,7 +49,7 @@ fn deny(reason: impl Into<String>) -> Verdict {
     Verdict::Deny(reason.into())
 }
 
-fn domain_matches(host: &str, domain: &str) -> bool {
+pub(crate) fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain
         || (host.len() > domain.len()
             && host.ends_with(domain)
@@ -70,19 +71,17 @@ impl Policy {
         }
     }
 
-    pub fn youtube_restricted(&self) -> bool {
-        !self.youtube.allowed_channels.is_empty() || self.manages_channels()
+    fn websites_verdict(&self, host: &str) -> Verdict {
+        if self.host_allowed(host) {
+            Verdict::Allow
+        } else {
+            deny(format!("{host} is not on the list of allowed websites."))
+        }
     }
 
     /// Whether the child runs a channel of their own (see `managed_channels`).
     pub fn manages_channels(&self) -> bool {
         !self.youtube.managed_channels.is_empty()
-    }
-
-    /// Some allowed/managed entries are channel IDs rather than handles.
-    fn lists_channel_ids(&self) -> bool {
-        let yt = &self.youtube;
-        yt.allowed_channels.iter().chain(&yt.managed_channels).any(|c| c.starts_with("UC"))
     }
 
     fn channel_listed(list: &[String], info: &ChannelInfo) -> bool {
@@ -91,11 +90,6 @@ impl Policy {
                 || info.handle.as_deref().map(str::to_ascii_lowercase).as_deref()
                     == Some(entry.as_str())
         })
-    }
-
-    /// Watchable: approved or managed.
-    pub fn channel_allowed(&self, info: &ChannelInfo) -> bool {
-        Self::channel_listed(&self.youtube.allowed_channels, info) || self.channel_managed(info)
     }
 
     /// One of the child's own channels: comments are shown on its pages and videos.
@@ -136,101 +130,145 @@ impl Policy {
         if host.is_empty() {
             return deny("That address has no host.");
         }
-
-        if is_youtube_host(&host) {
-            return self.evaluate_youtube(&parsed, &host, frame, depth);
-        }
-        if host == GOOGLE_SIGNIN_HOST
-            && self.manages_channels()
-            && !Self::domain_listed(&self.blocked_domains, &host)
-        {
-            return Verdict::Allow;
-        }
-        if self.host_allowed(&host) {
-            Verdict::Allow
-        } else {
-            deny(format!("{host} is not on the list of allowed websites."))
+        match self.engine.set.site_for(&host) {
+            Some((i, site)) => self.evaluate_site(site, &self.engine.data[i], &parsed, &host, frame, depth),
+            None => self.websites_verdict(&host),
         }
     }
 
-    fn evaluate_youtube(&self, url: &Url, host: &str, frame: FrameKind, depth: u8) -> Verdict {
-        let yt = &self.youtube;
-        let restricted = self.youtube_restricted();
-        if Self::domain_listed(&self.blocked_domains, host) {
-            return deny("YouTube is blocked.");
-        }
-        if matches!(host, STUDIO_HOST | YOUTUBE_ACCOUNT_HOST) {
-            return if self.manages_channels() {
-                Verdict::Allow
-            } else {
-                deny("YouTube Studio and YouTube accounts are turned off.")
+    /// The site file's rules, in order; the first that applies decides.
+    fn evaluate_site(&self, site: &Site, data: &SiteData, url: &Url, host: &str, frame: FrameKind, depth: u8) -> Verdict {
+        let m = site.route(url, host);
+        let env = SiteEnv { policy: self, data, host, captures: &m.captures, owner: None, own_page: false };
+        let capture = |name: &str| m.get(name).map(str::to_string);
+        for rule in &site.rules {
+            let applies = (rule.hosts.is_empty() || host_in(host, &rule.hosts))
+                && (rule.routes.is_empty() || m.route.is_some_and(|r| rule.routes.iter().any(|n| n == r)))
+                && rule.when.as_ref().is_none_or(|w| w.eval(&env));
+            if !applies {
+                continue;
+            }
+            return match &rule.action {
+                Action::Allow => Verdict::Allow,
+                Action::Deny(reason) => deny(render(reason, capture)),
+                Action::Websites => self.websites_verdict(host),
+                Action::Follow(param) => {
+                    let target = url.query_pairs().find(|(k, _)| k == param.as_str()).map(|(_, v)| v.into_owned());
+                    match target {
+                        Some(t) if depth == 0 => self.evaluate_depth(&t, frame, 1),
+                        _ => deny("That link could not be checked."),
+                    }
+                }
+                Action::Check(name) => {
+                    let lookup = &site.lookups[name];
+                    match (m.get(&lookup.key), lookup.provider) {
+                        (Some(k), Provider::YoutubeVideo) => Verdict::CheckVideo(k.to_string()),
+                        (Some(k), Provider::YoutubeChannel) => Verdict::CheckChannel(k.to_string()),
+                        (None, _) => deny(site.otherwise.clone()),
+                    }
+                }
             };
         }
-        if !restricted && !self.host_allowed(host) {
-            return deny("YouTube is not on the list of allowed websites.");
-        }
+        deny(site.otherwise.clone())
+    }
 
-        let r = route(url);
-        match &r {
-            YtRoute::Short(_) if !yt.allow_shorts => return deny("YouTube Shorts are turned off."),
-            YtRoute::Search if !yt.allow_search => return deny("YouTube search is turned off."),
-            YtRoute::Redirect(target) => {
-                return match target {
-                    Some(t) if depth == 0 => self.evaluate_depth(t, frame, 1),
-                    _ => deny("That link could not be checked."),
-                };
+    /// The verdict once a lookup has answered, by the site file's `allow_if`.
+    fn lookup_verdict(&self, provider: Provider, info: &ChannelInfo) -> Verdict {
+        for (i, site) in self.engine.set.sites.iter().enumerate() {
+            let Some(lookup) = site.lookup_for(provider) else { continue };
+            let env = SiteEnv { policy: self, data: &self.engine.data[i], host: "", captures: &[], owner: Some(info), own_page: false };
+            if lookup.allow_if.eval(&env) {
+                return Verdict::Allow;
             }
-            _ => {}
+            let name = info.title.clone().or_else(|| info.handle.clone()).unwrap_or_else(|| "this channel".into());
+            return deny(render(&lookup.deny, |_| Some(name.clone())));
         }
-        if !restricted {
-            return Verdict::Allow;
-        }
-
-        match r {
-            YtRoute::Watch(id) | YtRoute::Embed(id) | YtRoute::Short(id) => Verdict::CheckVideo(id),
-            YtRoute::Channel(ChannelRef::Id(id)) => {
-                let info = ChannelInfo { id: Some(id), ..Default::default() };
-                self.channel_verdict(&info)
-            }
-            YtRoute::Channel(ChannelRef::Handle(h)) => {
-                let info = ChannelInfo { handle: Some(h.clone()), ..Default::default() };
-                match self.channel_verdict(&info) {
-                    Verdict::Deny(_) if self.lists_channel_ids() => Verdict::CheckChannel(h),
-                    v => v,
-                }
-            }
-            YtRoute::Channel(ChannelRef::Legacy(name)) => {
-                deny(format!("Old-style channel link \"{name}\" cannot be checked; use the channel's @handle."))
-            }
-            // Results still only lead to videos that pass the channel check.
-            YtRoute::Search => Verdict::Allow,
-            YtRoute::Home | YtRoute::Feed => {
-                deny("The YouTube home page and feeds are turned off. Use the start page to pick a channel.")
-            }
-            YtRoute::Playlist => deny("Playlists can mix channels, so they are turned off."),
-            YtRoute::Account if self.manages_channels() => Verdict::Allow,
-            YtRoute::Account => deny("Signing in to YouTube is turned off."),
-            YtRoute::Redirect(_) => unreachable!("handled above"),
-            YtRoute::Other => deny("This part of YouTube is not available."),
-        }
+        deny("No site file says how to check this.")
     }
 
     /// Verdict for a channel page once its channel is known.
     pub fn channel_verdict(&self, info: &ChannelInfo) -> Verdict {
-        if self.channel_allowed(info) {
-            Verdict::Allow
-        } else {
-            deny("This YouTube channel is not on the approved list.")
-        }
+        self.lookup_verdict(Provider::YoutubeChannel, info)
     }
 
     /// Verdict for a video once its channel is known.
     pub fn video_verdict(&self, info: &ChannelInfo) -> Verdict {
-        if self.channel_allowed(info) {
-            Verdict::Allow
-        } else {
-            let who = info.title.as_deref().or(info.handle.as_deref()).unwrap_or("this channel");
-            deny(format!("Videos from {who} are not on the approved list."))
+        self.lookup_verdict(Provider::YoutubeVideo, info)
+    }
+
+    /// The route and captured parts of `url`, if a site file covers it.
+    pub fn route_of(&self, url: &Url) -> Option<RouteMatch<'_>> {
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        let (_, site) = self.engine.set.site_for(&host)?;
+        Some(site.route(url, &host))
+    }
+
+    /// What to change on an allowed page of a site: built-in scripts to run and
+    /// CSS selectors to hide. `None` when no site file covers the page.
+    pub fn page_tweaks(&self, url: &str, own_channel_page: bool) -> Option<Tweaks> {
+        let url = Url::parse(url).ok().filter(|u| u.scheme() == "https" || u.scheme() == "http")?;
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        let (i, site) = self.engine.set.site_for(&host)?;
+        if host_in(&host, &site.skip_hosts) {
+            return None;
+        }
+        let m = site.route(&url, &host);
+        let env = SiteEnv {
+            policy: self,
+            data: &self.engine.data[i],
+            host: &host,
+            captures: &m.captures,
+            owner: None,
+            own_page: own_channel_page,
+        };
+        let on = |w: &Option<crate::sites::expr::Expr>| w.as_ref().is_none_or(|w| w.eval(&env));
+        Some(Tweaks {
+            scripts: site.scripts.iter().filter(|(_, w)| on(w)).map(|(n, _)| n.clone()).collect(),
+            hide: site.hide.iter().filter(|(w, _)| on(w)).flat_map(|(_, css)| css.iter().cloned()).collect(),
+        })
+    }
+}
+
+/// Changes to an allowed page, from its site file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tweaks {
+    /// Names from [`crate::sites::SCRIPTS`].
+    pub scripts: Vec<String>,
+    /// CSS selectors to hide.
+    pub hide: Vec<String>,
+}
+
+/// What a site file's conditions see.
+struct SiteEnv<'a> {
+    policy: &'a Policy,
+    data: &'a SiteData,
+    host: &'a str,
+    captures: &'a [(String, String)],
+    owner: Option<&'a ChannelInfo>,
+    own_page: bool,
+}
+
+impl Env for SiteEnv<'_> {
+    fn flag(&self, name: &str) -> bool {
+        self.data.flags.get(name).copied().unwrap_or(false)
+    }
+
+    fn list(&self, name: &str) -> &[String] {
+        self.data.lists.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn values(&self, name: &str) -> Vec<String> {
+        match (name, self.owner) {
+            ("owner", Some(o)) => o.id.iter().cloned().chain(o.handle.as_deref().map(str::to_ascii_lowercase)).collect(),
+            _ => self.captures.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect(),
+        }
+    }
+
+    fn builtin(&self, b: Builtin) -> bool {
+        match b {
+            Builtin::HostAllowed => self.policy.host_allowed(self.host),
+            Builtin::HostBlocked => Policy::domain_listed(&self.policy.blocked_domains, self.host),
+            Builtin::OwnChannelPage => self.own_page,
         }
     }
 }

@@ -1,0 +1,209 @@
+# How YouTube works, for Safe Browser.
+#
+# Every YouTube address is decided by the rules in this file, so when YouTube
+# changes its pages, this file is what gets updated, not the program.
+# The parent's choices (channels, on/off switches) stay in policy.json, under
+# "youtube".
+#
+# This copy is built into the browser. To change it without a new build, put an
+# edited copy in /etc/safe-browser/sites/youtube.yaml; it replaces the built-in
+# one and is picked up within 15 seconds. Check a change first: make site-check
+
+site: youtube
+
+# Addresses on these hosts (and their subdomains) are decided by this file.
+hosts: [youtube.com, youtu.be, youtube-nocookie.com, accounts.google.com]
+
+# The parent's settings for this site: policy.json "youtube".
+settings: youtube
+flags: [allow_search, allow_shorts, allow_comments, allow_recommendations]
+lists: [allowed_channels, managed_channels]
+
+# Named conditions, usable in the rules below.
+#   has LIST             the list is not empty
+#   NAME in [LISTS]      a captured value is in one of the lists
+#   some [LISTS] starts_with TEXT
+#   host_allowed, host_blocked   the policy's website lists
+#   not, and, or, ( )
+conditions:
+  # With channel lists YouTube is limited to those channels; without them it is
+  # an ordinary website, open only if youtube.com is an allowed website.
+  restricted: has allowed_channels or has managed_channels
+  # The child runs a channel: Google sign-in, Studio and comments on it.
+  runs_channel: has managed_channels
+
+# What captured parts of an address must look like (regular expressions).
+captures:
+  video: "[A-Za-z0-9_-]{11}"
+  channel: "UC[A-Za-z0-9_-]{22}"
+  handle: { pattern: "@.+", lowercase: true }
+  name: ".+"
+
+# Page types, by address. The first route that matches wins.
+#   /a/{x}     {x} captures one part (see captures)
+#   *          any one part        **  any number of parts (only at the end)
+#   account*   a part starting with "account"
+#   ?v={x}     a query parameter   host/path   only on that host
+routes:
+  home: ["/"]
+  watch: ["youtu.be/{video}/**", "/watch?v={video}", "/live/{video}", "/v/{video}"]
+  shorts: ["/shorts/{video}/**"]
+  playlist: ["/embed/videoseries/**", "/playlist/**"]
+  embed: ["/embed/{video}/**"]
+  search: ["/results/**", "/search/**"]
+  feeds: ["/feed/**", "/hashtag/**", "/gaming/**", "/trending/**", "/explore/**", "/podcasts/**"]
+  redirect: ["/redirect/**"]
+  account: ["/signin/**", "/signin_passive/**", "/logout/**", "/account*/**"]
+  channel: ["/channel/{channel}/**"]
+  legacy: ["/c/{name}/**", "/user/{name}/**"]
+  handle: ["/{handle}/**"]
+
+# The decision. The first rule that applies decides; each rule may name hosts,
+# routes and a condition, and does one of:
+#   allow: true    deny: REASON    check: LOOKUP    follow: QUERY-PARAMETER
+#   websites: true (decide like any other website, by the website lists)
+rules:
+  - hosts: [accounts.google.com]
+    when: runs_channel and not host_blocked
+    allow: true
+  - hosts: [accounts.google.com]
+    websites: true
+
+  - when: host_blocked
+    deny: YouTube is blocked.
+  - hosts: [studio.youtube.com, accounts.youtube.com]
+    when: runs_channel
+    allow: true
+  - hosts: [studio.youtube.com, accounts.youtube.com]
+    deny: YouTube Studio and YouTube accounts are turned off.
+  - when: not restricted and not host_allowed
+    deny: YouTube is not on the list of allowed websites.
+
+  # These switches apply even when YouTube is an ordinary allowed website.
+  - route: shorts
+    when: not allow_shorts
+    deny: YouTube Shorts are turned off.
+  - route: search
+    when: not allow_search
+    deny: YouTube search is turned off.
+  # An outbound link: decide where it really goes instead.
+  - route: redirect
+    follow: q
+  - when: not restricted
+    allow: true
+
+  # From here on, YouTube is limited to the channels in the lists.
+  - route: [watch, embed, shorts]
+    check: video
+  - route: channel
+    when: channel in [allowed_channels, managed_channels]
+    allow: true
+  - route: handle
+    when: handle in [allowed_channels, managed_channels]
+    allow: true
+  # A handle can be renamed or taken over; when the lists name channel IDs,
+  # find out which channel this handle belongs to now.
+  - route: handle
+    when: some [allowed_channels, managed_channels] starts_with UC
+    check: channel
+  - route: [channel, handle]
+    deny: This YouTube channel is not on the approved list.
+  - route: legacy
+    deny: Old-style channel link "{name}" cannot be checked; use the channel's @handle.
+  # Results only lead to videos that pass the channel check.
+  - route: search
+    allow: true
+  - route: [home, feeds]
+    deny: The YouTube home page and feeds are turned off. Use the start page to pick a channel.
+  - route: playlist
+    deny: Playlists can mix channels, so they are turned off.
+  - route: account
+    when: runs_channel
+    allow: true
+  - route: account
+    deny: Signing in to YouTube is turned off.
+
+# Anything no rule decided.
+otherwise: This part of YouTube is not available.
+
+# Questions that need YouTube's answer before a page is allowed. The page waits
+# while the browser asks; if YouTube can't be reached, the page is blocked.
+# {owner} in a reason is the channel's name.
+lookups:
+  video:
+    provider: youtube_video     # built in: the channel that uploaded a video
+    key: video
+    allow_if: owner in [allowed_channels, managed_channels]
+    deny: Videos from {owner} are not on the approved list.
+  channel:
+    provider: youtube_channel   # built in: a handle's channel ID (needs the API key)
+    key: handle
+    allow_if: owner in [allowed_channels, managed_channels]
+    deny: This YouTube channel is not on the approved list.
+
+# Changes made to allowed pages. Hiding is cosmetic: whatever is clicked still
+# goes through the rules above. own_channel_page: a page of the child's channel.
+page:
+  skip_hosts: [studio.youtube.com, accounts.youtube.com, accounts.google.com]
+  scripts:
+    # Turns YouTube's in-page navigation into real page loads, so every page
+    # goes through the rules.
+    - use: nav_lock
+      when: restricted
+  hide:
+    - when: not allow_comments and not own_channel_page
+      css: [ytd-comments, "#comments", ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer]
+    - when: not allow_shorts
+      css:
+        - ytd-reel-shelf-renderer
+        - ytd-rich-shelf-renderer[is-shorts]
+        - a[href^="/shorts"]
+        - ytd-guide-entry-renderer:has(a[title="Shorts"])
+        - ytd-mini-guide-entry-renderer[aria-label="Shorts"]
+        - yt-tab-shape[tab-title="Shorts"]
+    - when: not allow_search
+      css: [ytd-searchbox, yt-searchbox, "#search-icon-legacy", "ytd-masthead #center"]
+    - when: not allow_recommendations
+      css: ["#related", ytd-watch-next-secondary-results-renderer, .ytp-endscreen-content, .ytp-ce-element, .ytp-autonav-toggle-button-container]
+
+# make site-check: `expect` is checked against the rules (allow, deny, or
+# check = needs a lookup). Cases with `live` or `finds` are also opened in a
+# hidden browser: `live` is the final outcome, `finds` are page parts that must
+# exist (the ones hidden above), which shows when YouTube renamed them.
+tests:
+  policy:
+    allowed_domains: [wikipedia.org]
+    youtube:
+      allowed_channels: ["@khanacademy"]
+  cases:
+    - url: https://www.youtube.com/@khanacademy/videos
+      expect: allow
+      finds: ["ytd-masthead", "yt-searchbox, ytd-searchbox"]
+    - url: https://www.youtube.com/watch?v=RHamb6fs1CQ
+      expect: check
+      live: allow
+      finds: ["#comments", "#related"]
+    - url: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+      expect: check
+      live: deny
+    - url: https://www.youtube.com/@mrbeast
+      expect: deny
+      live: deny
+    - url: https://www.youtube.com/
+      expect: deny
+    - url: https://www.youtube.com/feed/trending
+      expect: deny
+    - url: https://www.youtube.com/shorts/RHamb6fs1CQ
+      expect: deny
+    - url: https://www.youtube.com/results?search_query=cats
+      expect: deny
+    - url: https://www.youtube.com/playlist?list=PL1
+      expect: deny
+    - url: https://www.youtube.com/redirect?q=https%3A%2F%2Fen.wikipedia.org%2F
+      expect: allow
+    - url: https://www.youtube.com/redirect?q=https%3A%2F%2Fevil.example%2F
+      expect: deny
+    - url: https://studio.youtube.com/
+      expect: deny
+    - url: https://accounts.google.com/ServiceLogin
+      expect: deny

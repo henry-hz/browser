@@ -133,7 +133,7 @@ pub(crate) type Out = Vec<String>;
 /// Validate with the browser's own rules, then replace the file in one step so the
 /// browser never sees a half-written file.
 fn save(path: &Path, text: &str) -> Res<()> {
-    Policy::from_json(text).map_err(|e| format!("change rejected, nothing was saved: {e}"))?;
+    Policy::from_json_at(text, path).map_err(|e| format!("change rejected, nothing was saved: {e}"))?;
     write_atomic(path, text)
 }
 
@@ -343,7 +343,7 @@ fn edit_loop(path: &Path, tmp: &Path, editor: &str, original: &str) -> Res<()> {
             println!("No changes.");
             return Ok(());
         }
-        match Policy::from_json(&text) {
+        match Policy::from_json_at(&text, path) {
             Ok(_) => {
                 save(path, &text)?;
                 println!("{SAVED}");

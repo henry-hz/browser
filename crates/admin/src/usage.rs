@@ -98,6 +98,8 @@ pub fn status(policy_path: &Path, usage_path: Option<&Path>) -> Res<()> {
     show("Own chan.", &named(&yt.managed_channels));
     let key = crate::channels::api_key(policy_path, yt.api_key.as_deref()).is_some();
     let by_handle = yt.allowed_channels.iter().chain(&yt.managed_channels).any(|c| c.starts_with('@'));
+    let files: Vec<String> = policy.engine.set.sites.iter().map(|s| format!("{} ({})", s.name, s.origin)).collect();
+    println!("Site files {}", files.join(", "));
     println!(
         "YouTube    {}",
         match (key, by_handle) {

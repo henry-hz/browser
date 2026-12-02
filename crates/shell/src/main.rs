@@ -6,6 +6,8 @@ mod client;
 mod history;
 mod nav;
 mod pages;
+#[cfg(debug_assertions)]
+mod sitecheck;
 mod state;
 mod tasks;
 mod theme;

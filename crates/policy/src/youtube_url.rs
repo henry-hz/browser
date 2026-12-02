@@ -1,4 +1,5 @@
-//! Classifies YouTube URLs into the routes the policy cares about.
+//! YouTube helpers: host and video-ID checks, and a typed view of the routes in
+//! config/sites/youtube.yaml.
 
 use url::Url;
 
@@ -42,47 +43,28 @@ pub fn is_video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn video(id: Option<&str>, make: fn(String) -> YtRoute) -> YtRoute {
-    match id {
-        Some(id) if is_video_id(id) => make(id.to_string()),
-        _ => YtRoute::Other,
-    }
-}
-
+/// The page type of a YouTube address, by the routes of the built-in
+/// config/sites/youtube.yaml (the browser itself decides with the active site
+/// files; this view is for callers and tests that want a typed answer).
 pub fn route(url: &Url) -> YtRoute {
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    let segs: Vec<&str> = url
-        .path_segments()
-        .map(|s| s.filter(|p| !p.is_empty()).collect())
-        .unwrap_or_default();
-    let query = |key: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-    };
-
-    if host == "youtu.be" || host.ends_with(".youtu.be") {
-        return video(segs.first().copied(), YtRoute::Watch);
-    }
-
-    match segs.as_slice() {
-        [] => YtRoute::Home,
-        ["watch"] => video(query("v").as_deref(), YtRoute::Watch),
-        ["live" | "v", id] => video(Some(id), YtRoute::Watch),
-        ["shorts", id, ..] => video(Some(id), YtRoute::Short),
-        ["embed", "videoseries", ..] => YtRoute::Playlist,
-        ["embed", id, ..] => video(Some(id), YtRoute::Embed),
-        ["results" | "search", ..] => YtRoute::Search,
-        ["feed" | "hashtag" | "gaming" | "trending" | "explore" | "podcasts", ..] => YtRoute::Feed,
-        ["playlist", ..] => YtRoute::Playlist,
-        ["redirect", ..] => YtRoute::Redirect(query("q")),
-        ["signin" | "signin_passive" | "logout", ..] => YtRoute::Account,
-        [first, ..] if first.starts_with("account") => YtRoute::Account,
-        ["channel", id, ..] => YtRoute::Channel(ChannelRef::Id((*id).to_string())),
-        ["c" | "user", name, ..] => YtRoute::Channel(ChannelRef::Legacy((*name).to_string())),
-        [first, ..] if first.starts_with('@') => {
-            YtRoute::Channel(ChannelRef::Handle(first.to_ascii_lowercase()))
-        }
+    let Ok(set) = crate::sites::SiteSet::builtin() else { return YtRoute::Other };
+    let Some(site) = set.site("youtube") else { return YtRoute::Other };
+    let host = url.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    let m = site.route(url, &host);
+    let cap = |name: &str| m.get(name).unwrap_or_default().to_string();
+    match m.route.unwrap_or("") {
+        "home" => YtRoute::Home,
+        "watch" => YtRoute::Watch(cap("video")),
+        "shorts" => YtRoute::Short(cap("video")),
+        "embed" => YtRoute::Embed(cap("video")),
+        "channel" => YtRoute::Channel(ChannelRef::Id(cap("channel"))),
+        "handle" => YtRoute::Channel(ChannelRef::Handle(cap("handle"))),
+        "legacy" => YtRoute::Channel(ChannelRef::Legacy(cap("name"))),
+        "search" => YtRoute::Search,
+        "feeds" => YtRoute::Feed,
+        "playlist" => YtRoute::Playlist,
+        "account" => YtRoute::Account,
+        "redirect" => YtRoute::Redirect(url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned())),
         _ => YtRoute::Other,
     }
 }

@@ -1,11 +1,12 @@
 //! Navigation enforcement: turns policy verdicts into CEF actions.
 //!
 //! * `before_browse` — every main/sub-frame navigation and redirect (authoritative).
-//! * `load_start` — on YouTube, injects a lock that turns in-page (single-page-app)
-//!   navigation into real page loads, so they all go through `before_browse`.
+//! * `load_start` — runs the built-in scripts a site file asks for, e.g. YouTube's
+//!   `nav_lock`, which turns in-page (single-page-app) navigation into real page
+//!   loads, so they all go through `before_browse`.
 //! * `address_changed` — backstop: if an in-page navigation slips past the lock,
 //!   it is re-issued as a real navigation (or blocked) before the new video plays.
-//! * `load_end` — cosmetic YouTube tweaks (hide comments/Shorts/search).
+//! * `load_end` — cosmetic changes from the site file (hide comments/Shorts/search).
 //!
 //! YouTube Studio (only reachable with `managed_channels`) is left alone: no lock,
 //! no hiding, and its own YouTube frames (previews of possibly private uploads,
@@ -14,8 +15,8 @@
 use crate::pages::{TIMEUP_URL, blocked_url};
 use crate::{history, state, tasks};
 use cef::*;
-use policy::youtube_url::{ChannelRef, YtRoute, is_youtube_host, route};
-use policy::{ChannelInfo, FrameKind, STUDIO_HOST, Verdict};
+use policy::youtube_url::is_youtube_host;
+use policy::{ChannelInfo, FrameKind, Policy, STUDIO_HOST, Verdict};
 use url::Url;
 
 fn frame_kind(frame: &Frame) -> FrameKind {
@@ -158,40 +159,45 @@ fn spawn_check(browser_id: i32, frame: Option<String>, url: String, lookup: Look
     });
 }
 
-/// Main frame of YouTube's public site (not Studio or the sign-in hand-off).
-fn youtube_site_page(frame: &Frame) -> Option<Url> {
-    if frame.is_main() == 0 {
-        return None;
-    }
-    let url = frame_url(frame)?;
-    let h = host(&url);
-    (is_youtube_host(&h) && h != STUDIO_HOST && !h.starts_with("accounts.")).then_some(url)
+/// A page or video of one of the child's own channels. Uses the captures the
+/// site file names `video`, `channel` and `handle`.
+fn managed_page(policy: &Policy, url: &Url) -> bool {
+    let s = state::get();
+    let Some(m) = policy.route_of(url) else { return false };
+    let info = if let Some(video) = m.get("video") {
+        s.resolver.cached(video)
+    } else if let Some(id) = m.get("channel") {
+        Some(ChannelInfo { id: Some(id.to_string()), ..Default::default() })
+    } else if let Some(h) = m.get("handle") {
+        s.resolver.cached_channel(h).or(Some(ChannelInfo { handle: Some(h.to_string()), ..Default::default() }))
+    } else {
+        None
+    };
+    info.is_some_and(|i| policy.channel_managed(&i))
 }
 
-/// A page or video of one of the child's own channels.
-fn managed_page(url: &Url) -> bool {
-    let s = state::get();
-    let info = match route(url) {
-        YtRoute::Watch(id) | YtRoute::Embed(id) => s.resolver.cached(&id),
-        YtRoute::Channel(ChannelRef::Id(id)) => Some(ChannelInfo { id: Some(id), ..Default::default() }),
-        YtRoute::Channel(ChannelRef::Handle(h)) => s
-            .resolver
-            .cached_channel(&h)
-            .or(Some(ChannelInfo { handle: Some(h), ..Default::default() })),
+/// The built-in scripts site files can ask for.
+fn script(name: &str) -> Option<&'static str> {
+    match name {
+        "nav_lock" => Some(NAV_LOCK_JS),
         _ => None,
-    };
-    info.is_some_and(|i| s.policy().channel_managed(&i))
+    }
 }
 
 pub fn load_start(frame: &Frame) {
-    if state::get().policy().youtube_restricted() && youtube_site_page(frame).is_some() {
-        run_js(frame, NAV_LOCK_JS);
+    let Some(url) = frame_url(frame).filter(|_| frame.is_main() != 0) else { return };
+    let Some(tweaks) = state::get().policy().page_tweaks(url.as_str(), false) else { return };
+    for code in tweaks.scripts.iter().filter_map(|n| script(n)) {
+        run_js(frame, code);
     }
 }
 
 pub fn load_end(frame: &Frame) {
-    if let Some(url) = youtube_site_page(frame) {
-        run_js(frame, &youtube_css_js(managed_page(&url)));
+    if let Some(url) = frame_url(frame).filter(|_| frame.is_main() != 0) {
+        let policy = state::get().policy();
+        if let Some(tweaks) = policy.page_tweaks(url.as_str(), managed_page(&policy, &url)) {
+            run_js(frame, &hide_js(&tweaks.hide));
+        }
     }
     #[cfg(debug_assertions)]
     dev_script(frame);
@@ -236,28 +242,13 @@ const NAV_LOCK_JS: &str = r#"(function () {
   });
 })();"#;
 
-/// CSS hiding is cosmetic (YouTube's markup changes); navigation checks are the
-/// real enforcement.
-fn youtube_css_js(own_channel: bool) -> String {
-    let policy = state::get().policy();
-    let yt = &policy.youtube;
-    let mut css: Vec<&str> = Vec::new();
-    if !yt.allow_comments && !own_channel {
-        css.push("ytd-comments, #comments, ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer");
-    }
-    if !yt.allow_shorts {
-        css.push("ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts], a[href^=\"/shorts\"], ytd-guide-entry-renderer:has(a[title=\"Shorts\"]), ytd-mini-guide-entry-renderer[aria-label=\"Shorts\"], yt-tab-shape[tab-title=\"Shorts\"]");
-    }
-    if !yt.allow_search {
-        css.push("ytd-searchbox, yt-searchbox, #search-icon-legacy, ytd-masthead #center");
-    }
-    if !yt.allow_recommendations {
-        css.push("#related, ytd-watch-next-secondary-results-renderer, .ytp-endscreen-content, .ytp-ce-element, .ytp-autonav-toggle-button-container");
-    }
-    if css.is_empty() {
+/// CSS hiding is cosmetic (sites change their markup); navigation checks are
+/// the real enforcement.
+fn hide_js(selectors: &[String]) -> String {
+    if selectors.is_empty() {
         return String::new();
     }
-    let rule = format!("{} {{ display: none !important; }}", css.join(", "));
+    let rule = format!("{} {{ display: none !important; }}", selectors.join(", "));
     format!(
         "(function(){{ if (window.__safeCss) return; window.__safeCss = true; \
          var s = document.createElement('style'); s.textContent = {}; \
