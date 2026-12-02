@@ -143,6 +143,9 @@ LOCK IT DOWN ON HIS MACHINE
   installed are blocked as soon as they are; blocks are re-applied after every
   apt run (upgrades replace programs). Add HOST=you@yossi-pc for his machine.
 
+  make lock-all                         everything below in one go, on this machine: install
+                                        Safe Browser, app-lock, lock, fix the mac-theme dock,
+                                        then check it all (bin/lock-all; safe to run again)
   make lock                             apply $(LOCK_FILE) (installs the lockdown the first time)
   make lock-status                      what is blocked right now
   make lock-add APP=steam               block a program too (name, /full/path or snap:name)
@@ -170,6 +173,16 @@ LOCK IT DOWN ON HIS MACHINE
   on the Denylist, tailscale.com and tailscale.io on the Allowlist; Tailscale
   admin console → this machine → "Disable key expiry".
   The scripts are bin/nextdns-lock and bin/tailscale-lock (each explains itself).
+
+  Software and admin rights (for $(LOCKED_USERS); safe to run again; HOST=… works too):
+  make app-lock                         he cannot install or remove software (App
+                                        Center, apt, snap, .deb), cannot run sudo, su
+                                        or pkexec, and is taken out of admin groups;
+                                        no password prompt appears in his account, so
+                                        even your password typed there does nothing
+  make app-status                       check it (`sudo bin/app-lock status` tests each action)
+  make app-unlock                       undo it
+  The script is bin/app-lock.
   - Where things are:
       /etc/safe-browser/            settings and YouTube key (root only: he can't change them)
       ~/.local/share/safe-browser/  everything the browser writes, in his account:
@@ -189,7 +202,8 @@ export HELP
 .PHONY: help run build test check admin dist install uninstall deploy remote clean \
 	status show edit log log-html allow block remove-site channel-add channel-own channel-remove channel-ids \
 	addtime limit apikey site-check hours lock lock-status lock-add lock-remove lock-edit lock-clean \
-	dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock
+	dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock \
+	app-lock app-status app-unlock lock-all
 
 help:
 	@echo "$$HELP"
@@ -318,15 +332,16 @@ lock-clean:
 	ssh -t $(HOST) sudo /usr/local/sbin/safe-browser-lockdown clean
 endif
 
-# ---- DNS through NextDNS, and Tailscale always on (bin/nextdns-lock, bin/tailscale-lock)
+# ---- DNS through NextDNS, Tailscale always on, no software or admin rights
+# ---- (bin/nextdns-lock, bin/tailscale-lock, bin/app-lock)
 
-# dns-* runs bin/nextdns-lock, tailscale-* bin/tailscale-lock; lock = install,
-# unlock = remove. Over SSH the script is copied into your home there first.
-netlock_script = $(if $(filter dns-%,$(1)),nextdns-lock,tailscale-lock)
+# dns-* runs bin/nextdns-lock, tailscale-* bin/tailscale-lock, app-* bin/app-lock;
+# lock = install, unlock = remove. Over SSH the script is copied into your home there first.
+netlock_script = $(if $(filter dns-%,$(1)),nextdns-lock,$(if $(filter app-%,$(1)),app-lock,tailscale-lock))
 netlock_cmd    = $(patsubst lock,install,$(patsubst unlock,remove,$(lastword $(subst -, ,$(1)))))
 netlock_sudo   = $(if $(filter %-status,$(1)),,$(2))
 
-dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock:
+dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock app-lock app-status app-unlock:
 ifeq ($(strip $(HOST)),)
 	$(call netlock_sudo,$@,$(SUDO)) $(NETLOCK_ENV) $(CURDIR)/bin/$(call netlock_script,$@) $(call netlock_cmd,$@)
 else
@@ -334,6 +349,10 @@ else
 	scp -q bin/$(call netlock_script,$@) $(HOST):$(REMOTE_DIR)-lockdown/
 	ssh -t $(HOST) "$(call netlock_sudo,$@,sudo) $(NETLOCK_ENV) /bin/bash $(REMOTE_DIR)-lockdown/$(call netlock_script,$@) $(call netlock_cmd,$@)"
 endif
+
+# Install, app-lock, lock, theme fix and checks, here (see bin/lock-all).
+lock-all:
+	$(CURDIR)/bin/lock-all
 
 lock-add lock-remove:
 	$(call need,APP,make $@ APP=name)

@@ -1,0 +1,255 @@
+#!/bin/bash
+# app-lock — the locked users cannot install software, and cannot become root.
+#
+#   sudo bin/app-lock install    apply (safe to run again)
+#   bin/app-lock status          what is in place (more with sudo)
+#   sudo bin/app-lock remove     undo everything
+#
+# Settings (environment, or edit the default below):  LOCKED_USERS="yossi"
+#
+# What it does, all root-owned:
+#  1. polkit says NO to the locked users for every action except a short list
+#     they could do anyway without any password (power off, USB drives, sound,
+#     brightness, …). So no password prompt ever appears in their session, and
+#     even typing an admin password gets them nothing: no pkexec or run0, no
+#     Settings > Users ("make me an administrator"), no date/time change, no
+#     admin:// in Files, no App Center, Software Updater, apt, snap or firmware
+#     updates. Network settings stay with bin/nextdns-lock and bin/tailscale-lock.
+#  2. They cannot run sudo, su or pkexec at all (file ACLs, re-applied after
+#     every apt run because upgrades replace those files).
+#  3. They are taken out of every group that means root (sudo, admin, lxd,
+#     docker, disk, empower, …), so no sudoers rule or polkit admin rule fits.
+#  4. Installed programs live in root-owned places (/usr, /snap, /opt), so the
+#     locked users cannot delete them.
+#
+# Not covered: a locked user can still put a program in their OWN home folder
+# (an AppImage, a downloaded binary, pip install --user) or run one from a USB
+# stick. That only affects their own account and never changes what is installed
+# on the machine. `status` (with sudo) lists what they have put in their home.
+set -euo pipefail
+
+LOCKED_USERS="${LOCKED_USERS:-yossi}"
+
+POLKIT_RULE=/etc/polkit-1/rules.d/00-app-lock.rules
+REAPPLY=/usr/local/sbin/app-lock-reapply
+APT_HOOK=/etc/apt/apt.conf.d/99app-lock
+# Programs that turn a password into root. Links are followed when blocking, so
+# both sudo implementations (sudo-rs and sudo.ws) and both su are covered.
+ROOT_PROGRAMS="/usr/bin/sudo /usr/bin/sudoedit /usr/bin/sudo.ws /usr/bin/su
+  /usr/lib/cargo/bin/sudo /usr/lib/cargo/bin/su /usr/bin/pkexec /usr/bin/doas"
+# Groups that are root, or one step from it.
+ROOT_GROUPS="sudo admin wheel root empower lxd incus-admin docker disk libvirt"
+
+die() { echo "app-lock: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo $0 $*"; }
+
+check_settings() {
+  local u
+  for u in $LOCKED_USERS; do
+    [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "not a user name: $u"
+    id -u "$u" >/dev/null 2>&1 || die "user $u does not exist"
+    [[ $(id -u "$u") -ne 0 ]] || die "never lock root"
+  done
+}
+
+polkit_rule() {
+  local list="" u
+  for u in $LOCKED_USERS; do list+="${list:+, }\"$u\""; done
+  cat <<EOF
+// app-lock: these users cannot install software or become root.
+// Written by bin/app-lock. Runs before the other rules (00-).
+//
+// Everything is refused for them, with no password prompt, except the actions
+// below, which they could do anyway without a password. So an admin password
+// typed into a prompt gives them nothing: not pkexec, run0, Settings > Users,
+// date and time, admin:// in Files, App Center, apt, snap or firmware updates.
+polkit.addRule(function(action, subject) {
+    var locked = [ $list ];
+    if (locked.indexOf(subject.user) < 0) return polkit.Result.NOT_HANDLED;
+    var id = action.id;
+    // Network and DNS settings: left to bin/nextdns-lock and bin/tailscale-lock.
+    if (id.indexOf("org.freedesktop.NetworkManager.") == 0) return polkit.Result.NOT_HANDLED;
+    // Apps keeping the screen awake, GNOME handling the power key and lid.
+    if (id.indexOf("org.freedesktop.login1.inhibit-") == 0) return polkit.Result.NOT_HANDLED;
+    var allowed = [
+        // shut down, restart, sleep
+        "org.freedesktop.login1.power-off", "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.reboot", "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.suspend", "org.freedesktop.login1.suspend-multiple-sessions",
+        "org.freedesktop.login1.chvt",
+        // USB sticks and other removable drives
+        "org.freedesktop.udisks2.filesystem-mount", "org.freedesktop.udisks2.encrypted-unlock",
+        "org.freedesktop.udisks2.eject-media", "org.freedesktop.udisks2.power-off-drive",
+        // sound, screen colours and brightness, sensors, power mode, braille
+        "org.freedesktop.RealtimeKit1.acquire-high-priority",
+        "org.freedesktop.RealtimeKit1.acquire-real-time",
+        "org.freedesktop.color-manager.create-device", "org.freedesktop.color-manager.create-profile",
+        "org.freedesktop.color-manager.delete-device", "org.freedesktop.color-manager.delete-profile",
+        "org.freedesktop.color-manager.device-inhibit", "org.freedesktop.color-manager.modify-device",
+        "org.freedesktop.color-manager.modify-profile", "org.freedesktop.color-manager.sensor-lock",
+        "org.gnome.mutter.backlight-helper", "net.hadess.SensorProxy.claim-sensor",
+        "org.freedesktop.UPower.PowerProfiles.switch-profile",
+        "org.freedesktop.UPower.PowerProfiles.hold-profile",
+        "org.a11y.brlapi.write-display",
+        // their own account: picture and name, fingerprint, print jobs, parental controls
+        "org.freedesktop.accounts.change-own-user-data", "net.reactivated.fprint.device.verify",
+        "org.opensuse.cupspkhelper.mechanism.job-edit",
+        "com.endlessm.ParentalControls.AccountInfo.ReadOwn",
+        "com.endlessm.ParentalControls.AppFilter.ReadOwn",
+        "com.endlessm.ParentalControls.SessionLimits.ReadOwn",
+        "org.freedesktop.Malcontent.WebFilter.ReadOwn"
+    ];
+    if (allowed.indexOf(id) >= 0) return polkit.Result.NOT_HANDLED;
+    return polkit.Result.NO;
+});
+EOF
+}
+
+reapply_script() {
+  cat <<EOF
+#!/bin/sh
+# Written by bin/app-lock: these users cannot run sudo, su or pkexec. Run after
+# every apt/dpkg run (/etc/apt/apt.conf.d/99app-lock), as upgrades replace them.
+for f in $(echo $ROOT_PROGRAMS); do
+  [ -e "\$f" ] || continue
+  real=\$(readlink -f "\$f")
+  for u in $LOCKED_USERS; do /usr/bin/setfacl -m "u:\$u:---" "\$real"; done
+done
+EOF
+}
+
+apt_hook() {
+  cat <<EOF
+// app-lock: upgrades replace sudo, su and pkexec and drop their block,
+// so it is applied again after every apt/dpkg run.
+DPkg::Post-Invoke { "if [ -x $REAPPLY ]; then $REAPPLY || true; fi"; };
+EOF
+}
+
+put() {  # put FILE MODE < content — write only when different; true when it changed
+  local f=$1 mode=$2 tmp
+  install -d -m 755 "$(dirname "$f")"
+  tmp=$(mktemp "$f.XXXXXX")  # no .rules ending: polkitd never reads it half-written
+  cat > "$tmp"
+  if [[ -f $f ]] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 1; fi
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$f"
+  echo "  wrote $f"
+}
+
+root_programs() {  # the real files behind ROOT_PROGRAMS that exist, once each
+  local f
+  for f in $ROOT_PROGRAMS; do [[ -e $f ]] && readlink -f "$f" || true; done | sort -u
+}
+
+# ---- commands ----------------------------------------------------------------------
+
+install_lock() {
+  need_root install
+  check_settings
+  [[ -d /etc/polkit-1 ]] || die "polkit is not installed"
+  command -v setfacl >/dev/null || die "setfacl is missing: apt install acl"
+  echo "Locking software and admin rights (locked users: $LOCKED_USERS)"
+  local u g
+  for u in $LOCKED_USERS; do
+    for g in $ROOT_GROUPS; do
+      if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then
+        gpasswd -d "$u" "$g" >/dev/null
+        echo "  took $u out of group $g (takes effect at their next login)"
+      fi
+    done
+  done
+  polkit_rule | put "$POLKIT_RULE" 644 || true
+  reapply_script | put "$REAPPLY" 755 || true
+  apt_hook | put "$APT_HOOK" 644 || true
+  "$REAPPLY"
+  echo "Done."
+  echo
+  status
+}
+
+remove_lock() {
+  need_root remove
+  local u f
+  rm -f "$POLKIT_RULE" "$APT_HOOK" "$REAPPLY"
+  for f in $(root_programs); do
+    for u in $LOCKED_USERS; do setfacl -x "u:$u" "$f" 2>/dev/null || true; done
+  done
+  echo "app-lock removed: the locked users can run sudo, su and pkexec again and"
+  echo "get password prompts. (Groups they were taken out of are not restored.)"
+}
+
+ok()  { printf '  \e[32mok\e[0m    %s\n' "$*"; }
+bad() { printf '  \e[31mNO\e[0m    %s\n' "$*"; }
+skip(){ printf '  --    %s\n' "$*"; }
+
+# pkcheck exits 1 = refused, 2 = would ask for a password, 0 = allowed
+asks() {  # asks USER ACTION — what polkit answers that user, as that user
+  local rc=0
+  runuser -u "$1" -- bash -c 'pkcheck --action-id "$1" --process $$' _ "$2" >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+
+status() {
+  echo "app-lock status (locked users: $LOCKED_USERS)"
+  local u g in_groups
+  for u in $LOCKED_USERS; do
+    id -u "$u" >/dev/null 2>&1 || { bad "user $u does not exist"; continue; }
+    in_groups=""
+    for g in $ROOT_GROUPS; do
+      id -nG "$u" | tr ' ' '\n' | grep -qx "$g" && in_groups+=" $g"
+    done
+    [[ -z $in_groups ]] && ok "$u is in no admin group" \
+                        || bad "$u is in group(s)$in_groups: run install"
+  done
+  if [[ $EUID -ne 0 ]]; then
+    skip "polkit rule, sudo/su/pkexec blocks and per-action checks: run with sudo"
+    return 0
+  fi
+  [[ -f $POLKIT_RULE ]] && ok "polkit rule in place ($POLKIT_RULE)" || bad "polkit rule missing ($POLKIT_RULE)"
+  [[ -x $REAPPLY && -f $APT_HOOK ]] && ok "blocks re-applied after apt ($APT_HOOK)" \
+                                    || bad "apt hook missing ($APT_HOOK, $REAPPLY)"
+  local f a r sudoers
+  for u in $LOCKED_USERS; do
+    id -u "$u" >/dev/null 2>&1 || continue
+    for f in $(root_programs); do
+      getfacl -cp "$f" 2>/dev/null | grep -qx "user:$u:---" \
+        && ok "$u cannot run $f" || bad "$u can run $f"
+    done
+    sudoers=$(grep -rEsl "^[^#]*(^|[[:space:],])$u([[:space:],=]|$)" /etc/sudoers /etc/sudoers.d/ || true)
+    [[ -z $sudoers ]] && ok "no sudoers rule names $u" || bad "sudoers rule for $u in: $sudoers"
+    # Each of these would otherwise ask for an admin password (or just work).
+    for a in org.freedesktop.policykit.exec org.freedesktop.systemd1.manage-units \
+             org.freedesktop.accounts.user-administration org.freedesktop.timedate1.set-time \
+             org.freedesktop.timedate1.set-timezone org.gtk.vfs.file-operations-helper \
+             org.freedesktop.login1.set-reboot-to-firmware-setup \
+             io.snapcraft.snapd.manage org.freedesktop.packagekit.package-install \
+             org.freedesktop.packagekit.package-remove org.debian.apt.install-or-remove-packages \
+             com.ubuntu.softwareproperties.applychanges org.freedesktop.fwupd.update-internal; do
+      pkaction --action-id "$a" >/dev/null 2>&1 || continue
+      r=$(asks "$u" "$a")
+      [[ $r == 1 ]] && ok "$u refused outright: $a" || bad "$u is not refused ($a, pkcheck exit $r)"
+    done
+    # what they have put in their own home (allowed, but worth knowing)
+    local h found
+    h=$(getent passwd "$u" | cut -d: -f6)
+    found=$(find "$h" -xdev \( -path "$h/.cache" -o -path "$h/snap" -o -path "$h/.mozilla" \) -prune -o \
+              -type f \( -iname '*.AppImage' -o -path "$h/.local/bin/*" -o -path "$h/bin/*" \
+                         -o -path "$h/.cargo/bin/*" \) -print 2>/dev/null | head -20 || true)
+    [[ -d $h/.local/share/flatpak ]] && found+=$'\n'"$h/.local/share/flatpak (user Flatpak)"
+    if [[ -n $found ]]; then
+      echo "  --    programs $u has put in their own home (only affect their account):"
+      sed 's/^/          /' <<<"$found"
+    else
+      ok "$u has no programs of their own in $h"
+    fi
+  done
+}
+
+case "${1:-help}" in
+  install) install_lock ;;
+  remove)  remove_lock ;;
+  status)  status ;;
+  show)    polkit_rule; echo; reapply_script ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; [[ ${1:-help} == help ]] ;;
+esac

@@ -59,6 +59,15 @@ struct Ui {
     live_browsers: usize,
     closing: bool,
     remaining: Option<u64>,
+    /// The page full screen (a video's full-screen button): which browser asked,
+    /// and whether the window was already full screen (F11) before it did.
+    page_fullscreen: Option<PageFullscreen>,
+}
+
+#[derive(Clone, Copy)]
+struct PageFullscreen {
+    browser: i32,
+    window_was_full: bool,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -77,6 +86,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     live_browsers: 0,
     closing: false,
     remaining: None,
+    page_fullscreen: None,
 });
 
 fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
@@ -93,6 +103,28 @@ fn s(text: &str) -> CefString {
 pub fn create_window() {
     let mut delegate = MainWindow::new();
     window_create_top_level(Some(&mut delegate));
+}
+
+/// Safe Browser was launched again while this process still runs: bring its
+/// window to the front. If that window was closed and the process is still
+/// winding down (pages finishing closing), open a new window instead; doing
+/// nothing here left a second click on the icon with no effect.
+pub fn relaunched() {
+    let window = with(|ui| {
+        if ui.window.is_none() {
+            ui.closing = false; // the pages still closing must not quit the app now
+        }
+        ui.window.clone()
+    });
+    let Some(window) = window else {
+        create_window();
+        return;
+    };
+    if window.is_minimized() != 0 {
+        window.restore();
+    }
+    window.show();
+    window.activate();
 }
 
 wrap_window_delegate! {
@@ -129,7 +161,21 @@ wrap_window_delegate! {
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             let quit = with(|ui| {
+                // Forget the window's views and tabs: its browsers go with it
+                // (`browser_closed` still counts them down), and a window opened
+                // by a relaunch must start clean.
                 ui.window = None;
+                ui.address = None;
+                ui.strip = None;
+                ui.content = None;
+                ui.toolbar = None;
+                ui.chrome_buttons.clear();
+                ui.brand = None;
+                ui.energy = None;
+                ui.tabs.clear();
+                ui.early.clear();
+                ui.active = None;
+                ui.page_fullscreen = None;
                 ui.closing = true;
                 ui.live_browsers == 0
             });
@@ -152,7 +198,13 @@ wrap_window_delegate! {
             if let Some(window) = window
                 && is_completed != 0
             {
-                show_chrome(window.is_fullscreen() == 0);
+                let full = window.is_fullscreen() != 0;
+                show_chrome(!full);
+                if !full {
+                    // Left full screen some other way (F11, the window manager):
+                    // the video must leave its full-screen mode too.
+                    exit_page_fullscreen();
+                }
             }
         }
 
@@ -279,6 +331,15 @@ pub fn open_tab(url: &str) {
 }
 
 fn activate(id: u32) {
+    // Another tab comes to the front: a video full screen in the old one ends.
+    let leaving = with(|ui| {
+        let fs = ui.page_fullscreen?;
+        let new = ui.tabs.iter().find(|t| t.id == id)?.browser.as_ref().map(|b| b.identifier());
+        (new != Some(fs.browser)).then_some(fs.browser)
+    });
+    if let Some(browser) = leaving.and_then(browser_by_id).and_then(|b| b.host()) {
+        browser.exit_fullscreen(1);
+    }
     let Some((tabs, address, window, url)) = with(|ui| {
         let url = ui.tabs.iter().find(|t| t.id == id)?.url.clone();
         ui.active = Some(id);
@@ -381,6 +442,44 @@ fn show_chrome(visible: bool) {
     }
 }
 
+/// A page entered or left full screen (YouTube's full-screen button, its `f`
+/// key, a double click on the video). With Alloy style CEF only resizes the page
+/// inside the tab, so the window itself is made full screen here, and the tabs
+/// and toolbar are hidden, as with F11. Leaving it restores the window as it was.
+pub fn page_fullscreen(browser: &Browser, on: bool) {
+    let id = browser.identifier();
+    let Some(window) = with(|ui| ui.window.clone()) else { return };
+    if on {
+        let window_was_full = window.is_fullscreen() != 0;
+        with(|ui| ui.page_fullscreen = Some(PageFullscreen { browser: id, window_was_full }));
+        if !window_was_full {
+            window.set_fullscreen(1);
+        }
+        show_chrome(false);
+        return;
+    }
+    let Some(fs) = with(|ui| ui.page_fullscreen.take_if(|fs| fs.browser == id)) else { return };
+    if !fs.window_was_full && window.is_fullscreen() != 0 {
+        window.set_fullscreen(0);
+        show_chrome(true);
+    }
+}
+
+/// Esc: end a video's full screen. Returns `true` if one was ended.
+pub fn escape_fullscreen(browser: &Browser) -> bool {
+    let Some(host) = browser.host().filter(|h| h.is_fullscreen() != 0) else { return false };
+    host.exit_fullscreen(1);
+    true
+}
+
+/// The window left full screen: tell the page that went full screen to leave it.
+fn exit_page_fullscreen() {
+    let Some(fs) = with(|ui| ui.page_fullscreen.take()) else { return };
+    if let Some(host) = browser_by_id(fs.browser).and_then(|b| b.host()) {
+        host.exit_fullscreen(1);
+    }
+}
+
 // ---- events from the browser client --------------------------------------------
 
 pub fn browser_by_id(id: i32) -> Option<Browser> {
@@ -402,6 +501,15 @@ pub fn browser_created() {
 }
 
 pub fn browser_closed(browser: &Browser) {
+    let id = browser.identifier();
+    let gave_back = with(|ui| ui.page_fullscreen.take_if(|fs| fs.browser == id));
+    if let Some(fs) = gave_back
+        && !fs.window_was_full
+        && let Some(window) = with(|ui| ui.window.clone())
+    {
+        window.set_fullscreen(0);
+        show_chrome(true);
+    }
     let quit = with(|ui| {
         if let Some(i) = tab_index(ui, browser) {
             ui.tabs.remove(i);

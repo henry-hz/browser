@@ -81,6 +81,7 @@ programs:
   # App stores and other ways to install software
   - /usr/bin/flatpak
   - /usr/bin/gnome-software
+  - /usr/bin/extension-manager   # installs GNOME Shell extensions from the internet
   # Chat and games stores
   - /usr/bin/discord
   - /usr/bin/telegram-desktop

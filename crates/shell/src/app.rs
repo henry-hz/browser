@@ -1,6 +1,6 @@
 //! CEF application object: runs in every process (browser, renderer, GPU…).
 
-use crate::{pages, timer, ui};
+use crate::{client, pages, timer, ui};
 use cef::*;
 use policy::INTERNAL_SCHEME;
 
@@ -44,6 +44,27 @@ wrap_browser_process_handler! {
             pages::register();
             ui::create_window();
             timer::start();
+        }
+
+        /// Safe Browser was started again while it is running (a second click on
+        /// its icon): CEF hands that launch to this process. Bring our window to
+        /// the front, or open a new one if it was closed. Returning 0 would make
+        /// CEF open a plain Chrome window with no policy at all, which is how the
+        /// filter used to be bypassed.
+        fn on_already_running_app_relaunch(
+            &self,
+            _command_line: Option<&mut CommandLine>,
+            _current_directory: Option<&CefString>,
+        ) -> i32 {
+            ui::relaunched();
+            1
+        }
+
+        /// Used for any browser window Chrome's own UI creates rather than us. It
+        /// gets a client that loads nothing and closes it straight away; without
+        /// one it would run unmanaged, with none of our handlers.
+        fn default_client(&self) -> Option<Client> {
+            Some(client::LockedClient::new())
         }
     }
 }

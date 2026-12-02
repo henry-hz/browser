@@ -75,7 +75,12 @@ fn main() -> ExitCode {
         ..Default::default()
     };
     if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut app), std::ptr::null_mut()) != 1 {
-        eprintln!("CEF failed to initialize");
+        // Already running: CEF passed this launch to that process, which brings
+        // its window to the front or opens a new one (`on_already_running_app_relaunch`).
+        if get_exit_code() == Resultcode::NORMAL_EXIT_PROCESS_NOTIFIED.get_raw() as i32 {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("CEF failed to initialize (exit code {})", get_exit_code());
         return ExitCode::FAILURE;
     }
     run_message_loop();

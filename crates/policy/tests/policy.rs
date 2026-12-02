@@ -194,6 +194,7 @@ fn managed_channels_unlock_signin_studio_and_comments() {
     assert_eq!(v("https://studio.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx/videos"), Verdict::Allow);
     assert_eq!(v("https://accounts.google.com/ServiceLogin?service=youtube"), Verdict::Allow);
     assert_eq!(v("https://accounts.youtube.com/accounts/SetSID"), Verdict::Allow);
+    assert_eq!(v("https://accounts.google.co.il/accounts/SetSID?ssdc=1"), Verdict::Allow, "end of sign-in in Israel");
     assert_eq!(v("https://www.youtube.com/signin?action_handle_signin=true"), Verdict::Allow);
     assert_eq!(v("https://www.youtube.com/account"), Verdict::Allow);
     assert!(denied(v("https://mail.google.com/")), "only sign-in, not the rest of Google");
@@ -210,6 +211,7 @@ fn managed_channels_unlock_signin_studio_and_comments() {
     let b = base();
     assert!(denied(b.evaluate("https://studio.youtube.com/", MAIN)));
     assert!(denied(b.evaluate("https://accounts.google.com/ServiceLogin", MAIN)));
+    assert!(denied(b.evaluate("https://accounts.google.co.il/accounts/SetSID", MAIN)));
     assert!(denied(b.evaluate("https://www.youtube.com/signin", MAIN)));
     assert!(Policy::from_json(r#"{"youtube":{"managed_channels":["bad handle"]}}"#).is_err());
 }

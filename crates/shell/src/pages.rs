@@ -2,7 +2,7 @@
 
 use crate::state;
 use cef::*;
-use policy::{DefaultPolicy, INTERNAL_SCHEME, STUDIO_HOST};
+use policy::{DefaultPolicy, INTERNAL_SCHEME, STUDIO_HOST, YoutubePolicy};
 use std::sync::{Arc, Mutex};
 use url::Url;
 
@@ -190,6 +190,16 @@ fn site_card(domain: &str) -> Card {
 }
 
 /// `channel` is the list entry (`@handle` or `UC…`); `label` is what to show.
+/// The entries of a channel list to show as cards. A channel can be listed twice,
+/// by @handle and by ID (labelled with that handle), so that links of both kinds
+/// work without an API key; it gets one card, the handle's.
+fn shown_channels<'a>(yt: &'a YoutubePolicy, list: &'a [String]) -> impl Iterator<Item = &'a String> {
+    list.iter().filter(move |c| {
+        let label = yt.label(c);
+        !(c.starts_with("UC") && list.iter().any(|o| o.starts_with('@') && o.eq_ignore_ascii_case(label)))
+    })
+}
+
 fn channel_card(channel: &str, label: &str, detail: &str, tag: Option<&'static str>) -> Card {
     let path = if channel.starts_with('@') { channel.to_string() } else { format!("channel/{channel}") };
     Card {
@@ -287,7 +297,7 @@ fn start_page() -> String {
     };
     if p.manages_channels() {
         let mut cards: Vec<Card> =
-            p.youtube.managed_channels.iter().map(|c| channel_card(c, p.youtube.label(c), "Your channel", Some("OWNER"))).collect();
+            shown_channels(&p.youtube, &p.youtube.managed_channels).map(|c| channel_card(c, p.youtube.label(c), "Your channel", Some("OWNER"))).collect();
         cards.push(Card {
             href: format!("https://{STUDIO_HOST}/"),
             name: "YouTube Studio".into(),
@@ -325,7 +335,7 @@ fn start_page() -> String {
     }
     if !p.youtube.allowed_channels.is_empty() {
         let cards: Vec<Card> =
-            p.youtube.allowed_channels.iter().map(|c| channel_card(c, p.youtube.label(c), "YouTube channel", None)).collect();
+            shown_channels(&p.youtube, &p.youtube.allowed_channels).map(|c| channel_card(c, p.youtube.label(c), "YouTube channel", None)).collect();
         body += &next("YouTube channels");
         body += &grid(&cards);
     }

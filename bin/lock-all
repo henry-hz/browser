@@ -1,0 +1,59 @@
+#!/bin/bash
+# lock-all — apply everything for the locked user(s) on THIS machine, in one go:
+#   1. build and install the current Safe Browser
+#   2. app-lock: no installing software, no sudo/su/pkexec, no admin prompts
+#   3. lockdown: re-apply config/lockdown.yaml (other browsers, downloaders, …)
+#   4. mac theme: (re)install it if the dock add-on is missing or broken
+#   5. check it all
+#
+#   bin/lock-all        run as yourself, not with sudo (asks for your password once)
+#
+# Safe to run again: steps that are already done change nothing. Settings
+# (environment):  LOCKED_USERS="yossi"
+set -euo pipefail
+
+LOCKED_USERS="${LOCKED_USERS:-yossi}"
+DOCK=dash-to-dock@micxgx.gmail.com
+
+die() { echo "lock-all: $*" >&2; exit 1; }
+step() { printf '\n\e[1m== %s\e[0m\n' "$*"; }
+
+[[ $EUID -ne 0 ]] || die "run as yourself, not with sudo (the build must not belong to root)"
+cd "$(dirname "$(readlink -f "$0")")/.."
+[[ -f Makefile && -x bin/app-lock && -x bin/mac-theme ]] || die "run it from the Safe Browser folder"
+for u in $LOCKED_USERS; do id -u "$u" >/dev/null 2>&1 || die "user $u does not exist"; done
+trap 'echo; echo "lock-all: stopped at the step above; nothing after it was done." >&2' ERR
+
+# Ask for the password once, then keep sudo fresh while the long steps run.
+sudo -v
+while sleep 50; do sudo -n -v 2>/dev/null || exit; kill -0 $$ 2>/dev/null || exit; done &
+KEEP=$!
+trap 'kill $KEEP 2>/dev/null' EXIT
+
+# HOST= : every make target acts on this machine, never over SSH.
+step "1/5 Safe Browser: build and install"
+make --no-print-directory HOST= dist
+sudo make --no-print-directory HOST= install
+
+step "2/5 No software installs and no admin rights for $LOCKED_USERS"
+make --no-print-directory HOST= LOCKED_USERS="$LOCKED_USERS" app-lock
+
+step "3/5 Other internet apps blocked (config/lockdown.yaml)"
+make --no-print-directory HOST= lock
+
+step "4/5 Mac theme and dock"
+for u in $LOCKED_USERS; do
+  home=$(getent passwd "$u" | cut -d: -f6)
+  if sudo test -f "$home/.local/share/gnome-shell/extensions/$DOCK/schemas/gschemas.compiled"; then
+    echo "  $u: theme and dock already fine, skipped"
+  else
+    sudo bin/mac-theme install "$u"
+  fi
+done
+
+step "5/5 Check"
+sudo env LOCKED_USERS="$LOCKED_USERS" bin/app-lock status
+make --no-print-directory HOST= lock-status
+
+echo
+echo "All done. $LOCKED_USERS: log out and back in (the dock and the new blocks take effect then)."

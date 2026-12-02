@@ -146,16 +146,16 @@ fn mistakes_in_site_files_are_reported_with_where() {
 fn page_tweaks_follow_the_settings() {
     let p = Policy::from_json(r#"{"youtube": {"allowed_channels": ["@good"], "allow_shorts": true}}"#).unwrap();
     let t = p.page_tweaks("https://www.youtube.com/watch?v=dQw4w9WgXcQ", false).unwrap();
-    assert_eq!(t.scripts, vec!["nav_lock"]);
+    assert_eq!(t.scripts, vec!["nav_lock", "hd_video"]);
     assert!(t.hide.contains(&"#comments".to_string()));
     assert!(!t.hide.contains(&"ytd-reel-shelf-renderer".to_string()), "shorts allowed");
     let own = p.page_tweaks("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true).unwrap();
     assert!(!own.hide.contains(&"#comments".to_string()), "comments on the child's own channel");
     assert_eq!(p.page_tweaks("https://studio.youtube.com/", false), None);
     assert_eq!(p.page_tweaks("https://en.wikipedia.org/", false), None);
-    // Without channel lists there is no navigation lock.
+    // Without channel lists there is no navigation lock; HD is always asked for.
     let open = Policy::from_json(r#"{"allowed_domains": ["youtube.com"]}"#).unwrap();
-    assert!(open.page_tweaks("https://www.youtube.com/", false).unwrap().scripts.is_empty());
+    assert_eq!(open.page_tweaks("https://www.youtube.com/", false).unwrap().scripts, vec!["hd_video"]);
 }
 
 #[test]

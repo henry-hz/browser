@@ -25,7 +25,7 @@ use url::Url;
 /// Folder next to policy.json with site files that replace or add to the built-in ones.
 pub const SITES_DIR: &str = "sites";
 /// Scripts the browser has built in; a site file picks them by name.
-pub const SCRIPTS: [&str; 1] = ["nav_lock"];
+pub const SCRIPTS: [&str; 2] = ["nav_lock", "hd_video"];
 const BUILTIN: [(&str, &str); 1] =
     [("youtube.yaml", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/sites/youtube.yaml")))];
 

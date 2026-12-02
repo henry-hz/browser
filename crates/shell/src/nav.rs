@@ -180,6 +180,7 @@ fn managed_page(policy: &Policy, url: &Url) -> bool {
 fn script(name: &str) -> Option<&'static str> {
     match name {
         "nav_lock" => Some(NAV_LOCK_JS),
+        "hd_video" => Some(HD_VIDEO_JS),
         _ => None,
     }
 }
@@ -240,6 +241,31 @@ const NAV_LOCK_JS: &str = r#"(function () {
       return orig.apply(this, arguments);
     };
   });
+})();"#;
+
+/// Plays each video in HD instead of YouTube's "Auto", which picks by player size
+/// and starts low (240p in a normal window). The highest level the screen can
+/// show, at most 1080p: without H.264 in this browser, HD comes as AV1 or VP9,
+/// decoded by the processor, and 1440p/4K would stutter. Once per video, so a
+/// quality chosen in the player's menu afterwards stays.
+const HD_VIDEO_JS: &str = r#"(function () {
+  if (window.__safeHd) return; window.__safeHd = true;
+  var px = Math.min(screen.width, screen.height) * (window.devicePixelRatio || 1);
+  var order = [['hd1080', 1080], ['hd720', 720], ['large', 480]];
+  var done = '';
+  setInterval(function () {
+    var p = document.getElementById('movie_player');
+    if (!p || !p.getAvailableQualityLevels || !p.getVideoData || !p.setPlaybackQualityRange) return;
+    var id = (p.getVideoData() || {}).video_id, levels = p.getAvailableQualityLevels();
+    if (!id || id === done || !levels.length) return;
+    done = id;
+    for (var i = 0; i < order.length; i++) {
+      if (order[i][1] <= px + 1 && levels.indexOf(order[i][0]) >= 0) {
+        p.setPlaybackQualityRange(order[i][0], order[i][0]);
+        return;
+      }
+    }
+  }, 1000);
 })();"#;
 
 /// CSS hiding is cosmetic (sites change their markup); navigation checks are

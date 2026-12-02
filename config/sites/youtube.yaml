@@ -12,7 +12,9 @@
 site: youtube
 
 # Addresses on these hosts (and their subdomains) are decided by this file.
-hosts: [youtube.com, youtu.be, youtube-nocookie.com, accounts.google.com]
+# Google sign-in ends by setting its cookie on the country's own Google domain
+# too (in Israel accounts.google.co.il/accounts/SetSID); blocking it breaks it.
+hosts: [youtube.com, youtu.be, youtube-nocookie.com, accounts.google.com, accounts.google.co.il]
 
 # The parent's settings for this site: policy.json "youtube".
 settings: youtube
@@ -63,10 +65,10 @@ routes:
 #   allow: true    deny: REASON    check: LOOKUP    follow: QUERY-PARAMETER
 #   websites: true (decide like any other website, by the website lists)
 rules:
-  - hosts: [accounts.google.com]
+  - hosts: [accounts.google.com, accounts.google.co.il]
     when: runs_channel and not host_blocked
     allow: true
-  - hosts: [accounts.google.com]
+  - hosts: [accounts.google.com, accounts.google.co.il]
     websites: true
 
   - when: host_blocked
@@ -144,12 +146,16 @@ lookups:
 # Changes made to allowed pages. Hiding is cosmetic: whatever is clicked still
 # goes through the rules above. own_channel_page: a page of the child's channel.
 page:
-  skip_hosts: [studio.youtube.com, accounts.youtube.com, accounts.google.com]
+  skip_hosts: [studio.youtube.com, accounts.youtube.com, accounts.google.com, accounts.google.co.il]
   scripts:
     # Turns YouTube's in-page navigation into real page loads, so every page
     # goes through the rules.
     - use: nav_lock
       when: restricted
+    # Plays videos in HD (as large as the screen, at most 1080p) instead of
+    # YouTube's "Auto", which starts low in a normal window. Quality can still
+    # be changed in the player's menu.
+    - use: hd_video
   hide:
     - when: not allow_comments and not own_channel_page
       css: [ytd-comments, "#comments", ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer]
@@ -182,7 +188,7 @@ tests:
     - url: https://www.youtube.com/watch?v=RHamb6fs1CQ
       expect: check
       live: allow
-      finds: ["#comments", "#related"]
+      finds: ["#comments", "#related", "#movie_player"]
     - url: https://www.youtube.com/watch?v=dQw4w9WgXcQ
       expect: check
       live: deny
@@ -206,4 +212,6 @@ tests:
     - url: https://studio.youtube.com/
       expect: deny
     - url: https://accounts.google.com/ServiceLogin
+      expect: deny
+    - url: https://accounts.google.co.il/accounts/SetSID
       expect: deny

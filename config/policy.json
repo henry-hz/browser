@@ -31,12 +31,16 @@
       "@khanacademy"
     ],
     "managed_channels": [
-      "@yossimtbbike"
+      "@yossimtbbike",
+      "UCOXGgldOF5036TIdAhisLKg"
     ],
     "allow_search": false,
     "allow_shorts": false,
     "allow_comments": false,
-    "allow_recommendations": false
+    "allow_recommendations": false,
+    "channel_labels": {
+      "UCOXGgldOF5036TIdAhisLKg": "@yossimtbbike"
+    }
   },
   "downloads": false,
   "devtools": false,

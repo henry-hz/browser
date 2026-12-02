@@ -35,6 +35,80 @@ wrap_client! {
     }
 }
 
+// For browsers we did not create (see `BrowserProcess::default_client`): every
+// navigation and popup is refused and the browser is closed at once.
+wrap_client! {
+    pub struct LockedClient;
+
+    impl Client {
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(LockedRequests::new())
+        }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(LockedLifeSpan::new())
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct LockedRequests;
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            1
+        }
+
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _target_url: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+        ) -> i32 {
+            1
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct LockedLifeSpan;
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            _target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            1
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                host.close_browser(1);
+            }
+        }
+    }
+}
+
 wrap_request_handler! {
     struct Requests;
 
@@ -154,6 +228,14 @@ wrap_display_handler! {
             0
         }
 
+        /// A video went full screen or left it: the window follows (Alloy style
+        /// leaves that to us).
+        fn on_fullscreen_mode_change(&self, browser: Option<&mut Browser>, fullscreen: i32) {
+            if let Some(browser) = browser {
+                ui::page_fullscreen(browser, fullscreen != 0);
+            }
+        }
+
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let (Some(browser), Some(title)) = (browser, title) {
                 let title = title.to_string();
@@ -257,6 +339,15 @@ wrap_keyboard_handler! {
                 {
                     host.show_dev_tools(Some(&WindowInfo::default()), None, None, None);
                 }
+                return 1;
+            }
+
+            // Esc ends a video's full screen (with Alloy style the page does not
+            // do it by itself); otherwise the page gets the key as usual.
+            if key == 0x1B && !ctrl && !alt && !shift
+                && let Some(browser) = browser.as_deref()
+                && ui::escape_fullscreen(browser)
+            {
                 return 1;
             }
 

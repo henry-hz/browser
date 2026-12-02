@@ -1,0 +1,213 @@
+#!/bin/bash
+# mac-theme — make GNOME on Ubuntu 26.04 look like macOS Tahoe, for ONE user.
+# Follows https://www.youtube.com/watch?v=WLdDvtx5BSM (Ksk Royal): MacTahoe GTK
+# theme + WhiteSur icons + Dash to Dock + Blur my Shell + User Themes, with
+# window corners rounded like Ubuntu's (WINDOW_RADIUS below), not MacTahoe's.
+#
+#   bin/mac-theme install            for YOURSELF (run as the user, NOT sudo)
+#   sudo bin/mac-theme install yossi for another account, even if not logged in
+#   bin/mac-theme status [user]      what is in place
+#   bin/mac-theme undo [user]        back to the Ubuntu look (Yaru); keeps the downloads
+#
+# Everything lands in that user's home (~/.themes, ~/.local/share/icons,
+# ~/.local/share/gnome-shell/extensions, ~/.config/gtk-4.0). Only that account
+# is touched. With sudo, the packages below are installed first (system-wide),
+# then the work runs as the target user inside a private D-Bus session, so the
+# user does not need to be logged in. They log out and in to see it.
+#
+# Without sudo it needs these packages once:
+#   sudo apt install -y sassc libglib2.0-dev-bin libxml2-utils gnome-tweaks \
+#        gnome-shell-extension-manager
+#
+# Not covered: Ulauncher (third-party apt repo: https://ulauncher.io), the macOS
+# cursor and fonts, and snap apps (Chromium, Thunderbird, App Center) which keep
+# their own look.
+set -euo pipefail
+
+MAC_REV=1e45e19f510edb8cde18fa84d6cd5319f60b086b     # MacTahoe-gtk-theme, reviewed
+ICON_REV=73d8040                                       # WhiteSur-icon-theme, reviewed
+EXT_DIR=$HOME/.local/share/gnome-shell/extensions
+WORK=${XDG_CACHE_HOME:-$HOME/.cache}/mac-theme
+BACKUP=${XDG_CONFIG_HOME:-$HOME/.config}/mac-theme/dconf-before.ini
+EXT_IDS=(dash-to-dock@micxgx.gmail.com blur-my-shell@aunetx user-theme@gnome-shell-extensions.gcampax.github.com)
+EXT_PK=(307 3193 19)
+KEEP_EXT="'ding@rastersoft.com', 'tiling-assistant@ubuntu.com'"   # ubuntu-dock is replaced by Dash to Dock
+THEME=MacTahoe-Light
+ICONS=WhiteSur-light
+# Window corners: MacTahoe rounds them 24px; Ubuntu's own theme (Yaru) uses 15px.
+# Also used for notifications, the volume/brightness popup and Quick Settings.
+WINDOW_RADIUS=15px
+
+die() { echo "mac-theme: $*" >&2; exit 1; }
+say() { printf '\n== %s\n' "$*"; }
+
+need() {
+  local missing=() c
+  for c in git unzip python3 sassc glib-compile-resources glib-compile-schemas gsettings dconf; do
+    command -v "$c" >/dev/null || missing+=("$c")
+  done
+  [[ -n ${MAC_PREFETCH:-} ]] || command -v curl >/dev/null || missing+=(curl)
+  ((${#missing[@]} == 0)) && return 0
+  echo "Missing: ${missing[*]}" >&2
+  die "run once:  sudo apt install -y sassc libglib2.0-dev-bin libxml2-utils gnome-tweaks gnome-shell-extension-manager"
+}
+
+fetch() {  # fetch NAME URL REV — shallow clone pinned at REV
+  local dir=$WORK/$1
+  rm -rf "$dir"
+  git clone -q "$2" "$dir"
+  git -C "$dir" checkout -q "$3"
+}
+
+fetch_extensions() {  # fetch_extensions DIR — download the zips (needs curl)
+  local dir=$1 shell i uuid url zip
+  shell=$(gnome-shell --version | awk '{print int($3)}')
+  install -d "$dir"
+  for i in "${!EXT_IDS[@]}"; do
+    uuid=${EXT_IDS[$i]}
+    url=$(curl -fsS --max-time 30 "https://extensions.gnome.org/extension-info/?pk=${EXT_PK[$i]}&shell_version=$shell" |
+          python3 -I -c 'import json,sys;print(json.load(sys.stdin)["download_url"])') || die "no $uuid build for GNOME $shell"
+    zip=$dir/$uuid.zip
+    curl -fsSL --max-time 90 -o "$zip" "https://extensions.gnome.org$url"
+    unzip -p "$zip" metadata.json | python3 -I -c 'import json,sys;assert json.load(sys.stdin)["uuid"]==sys.argv[1]' "$uuid" \
+      || die "$uuid: downloaded file is not that extension"
+  done
+}
+
+install_extensions() {
+  local dir=${MAC_PREFETCH:-$WORK/ext} uuid
+  [[ -n ${MAC_PREFETCH:-} ]] || fetch_extensions "$dir"   # curl may be locked for the target user: root pre-fetches
+  for uuid in "${EXT_IDS[@]}"; do
+    rm -rf "${EXT_DIR:?}/$uuid"
+    install -d "$EXT_DIR/$uuid"
+    unzip -q -o "$dir/$uuid.zip" -d "$EXT_DIR/$uuid"
+    # extensions.gnome.org ships only the .gschema.xml; without the compiled file
+    # the extension fails to start, and the dock (Ubuntu's is turned off) is gone.
+    if [[ -d $EXT_DIR/$uuid/schemas ]]; then
+      glib-compile-schemas --strict "$EXT_DIR/$uuid/schemas" || die "$uuid: its settings schema does not compile"
+    fi
+    echo "  extension $uuid"
+  done
+}
+
+backup() {
+  [[ -f $BACKUP ]] && return 0
+  install -d "$(dirname "$BACKUP")"
+  dconf dump / > "$BACKUP"
+  echo "  saved your current settings to $BACKUP"
+}
+
+apply() {
+  say "Applying settings"
+  local exts="" i
+  for i in "${!EXT_IDS[@]}"; do exts+=", '${EXT_IDS[$i]}'"; done
+  gsettings set org.gnome.desktop.interface gtk-theme "$THEME"
+  gsettings set org.gnome.desktop.interface icon-theme "$ICONS"
+  gsettings set org.gnome.desktop.interface color-scheme default
+  gsettings set org.gnome.desktop.wm.preferences button-layout 'close,minimize,maximize:'   # buttons on the left
+  gsettings set org.gnome.shell enabled-extensions "[$KEEP_EXT$exts]"
+  dconf write /org/gnome/shell/extensions/user-theme/name "'$THEME'"
+  local d=/org/gnome/shell/extensions/dash-to-dock
+  dconf write $d/dock-position "'BOTTOM'"
+  dconf write $d/extend-height false
+  dconf write $d/dock-fixed false
+  dconf write $d/autohide true
+  dconf write $d/intellihide true
+  dconf write $d/dash-max-icon-size 52
+  dconf write $d/show-apps-at-top true               # Launchpad-style button first
+  dconf write $d/click-action "'focus-minimize-or-previews'"
+  dconf write $d/transparency-mode "'FIXED'"
+  dconf write $d/background-opacity 0.45
+  dconf write $d/running-indicator-style "'DOTS'"
+  dconf write $d/show-trash true
+  # blur-my-shell keeps its defaults (panel, dash and overview blur)
+}
+
+install_all() {
+  need
+  mkdir -p "$WORK"
+  say "Backup"
+  backup
+  say "Icons: WhiteSur"
+  fetch icons https://github.com/vinceliuice/WhiteSur-icon-theme "$ICON_REV"
+  (cd "$WORK/icons" && ./install.sh -a >/dev/null)
+  say "GTK + shell theme: MacTahoe (light and dark, Apple logo in the top bar)"
+  fetch gtk https://github.com/vinceliuice/MacTahoe-gtk-theme "$MAC_REV"
+  sed -i "s/^\$wm_radius: .*/\$wm_radius: $WINDOW_RADIUS;/" "$WORK/gtk/src/sass/_variables.scss"
+  grep -qxF "\$wm_radius: $WINDOW_RADIUS;" "$WORK/gtk/src/sass/_variables.scss" \
+    || die "MacTahoe changed: cannot set the window corner radius"
+  (cd "$WORK/gtk" && ./install.sh -c light -c dark -o normal -t default -l --shell -i apple)
+  say "Shell extensions"
+  install_extensions
+  apply
+  echo
+  echo "Done. Log out and back in to load the extensions and the shell theme."
+}
+
+undo() {
+  say "Back to the Ubuntu look"
+  gsettings reset org.gnome.desktop.interface gtk-theme
+  gsettings reset org.gnome.desktop.interface icon-theme
+  gsettings reset org.gnome.desktop.interface color-scheme
+  gsettings reset org.gnome.desktop.wm.preferences button-layout
+  gsettings set org.gnome.shell enabled-extensions "[$KEEP_EXT, 'ubuntu-dock@ubuntu.com']"
+  dconf reset -f /org/gnome/shell/extensions/dash-to-dock/
+  dconf reset -f /org/gnome/shell/extensions/user-theme/
+  rm -rf "$HOME/.config/gtk-4.0/gtk.css" "$HOME/.config/gtk-4.0/gtk-dark.css" "$HOME/.config/gtk-4.0/assets"
+  echo "  restored. Your full earlier settings are in $BACKUP (dconf load / < that file)."
+  echo "  The themes stay in ~/.themes and ~/.local/share/icons; log out and in to finish."
+}
+
+status() {
+  local i f
+  echo "gtk-theme:    $(gsettings get org.gnome.desktop.interface gtk-theme)"
+  echo "icon-theme:   $(gsettings get org.gnome.desktop.interface icon-theme)"
+  echo "buttons:      $(gsettings get org.gnome.desktop.wm.preferences button-layout)"
+  echo "enabled:      $(gsettings get org.gnome.shell enabled-extensions)"
+  [[ -d $HOME/.themes/$THEME ]] && echo "  ok  theme files ~/.themes/$THEME" || echo "  NO  theme files ~/.themes/$THEME"
+  [[ -d $HOME/.local/share/icons/$ICONS ]] && echo "  ok  icons ~/.local/share/icons/$ICONS" || echo "  NO  icons $ICONS"
+  for i in "${EXT_IDS[@]}"; do
+    [[ -d $HOME/.local/share/gnome-shell/extensions/$i ]] && f=ok || f=NO
+    [[ $f == ok && ! -f $HOME/.local/share/gnome-shell/extensions/$i/schemas/gschemas.compiled ]] && f=NO
+    echo "  $f  extension $i ($(gnome-extensions info "$i" 2>/dev/null | awk '/State/{print $2}'))"
+  done
+}
+
+as_other_user() {  # sudo bin/mac-theme CMD USER
+  local cmd=$1 user=$2 home tmp
+  id "$user" >/dev/null 2>&1 || die "no such user: $user"
+  home=$(getent passwd "$user" | cut -d: -f6)
+  [[ -d $home ]] || die "no home for $user"
+  if [[ $cmd == install ]]; then
+    say "System packages"
+    apt-get install -y sassc libglib2.0-dev-bin libxml2-utils gnome-tweaks \
+      gnome-shell-extension-manager git curl unzip dconf-cli dbus-daemon >/dev/null
+  fi
+  tmp=$(mktemp -d); chmod 755 "$tmp"
+  install -m 755 "$0" "$tmp/mac-theme"
+  if [[ $cmd == install ]]; then   # downloads happen here as root; the user may have curl locked
+    say "Downloading extensions"
+    fetch_extensions "$tmp/ext" || { rm -rf "$tmp"; die "extension download failed"; }
+    chmod -R a+rX "$tmp"
+  fi
+  say "Running as $user"
+  ( cd / && runuser -u "$user" -- env -i HOME="$home" USER="$user" LOGNAME="$user" \
+      PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb GSETTINGS_BACKEND=dconf MAC_PREFETCH="$tmp/ext" \
+      dbus-run-session -- "$tmp/mac-theme" "$cmd" ) || { rm -rf "$tmp"; die "failed for $user"; }
+  rm -rf "$tmp"
+  [[ $cmd == install ]] && echo "$user: log out and back in to see it."
+  return 0
+}
+
+if [[ $EUID -eq 0 ]]; then
+  [[ ${1:-} =~ ^(install|undo|status)$ && -n ${2:-} ]] || die "as root: sudo $0 install|undo|status USER"
+  as_other_user "$1" "$2"
+  exit 0
+fi
+
+case "${1:-help}" in
+  install) install_all ;;
+  undo)    undo ;;
+  status)  status ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; [[ ${1:-help} == help ]] ;;
+esac
