@@ -135,6 +135,11 @@ wrap_window_delegate! {
             Size { width: 1200, height: 800 }
         }
 
+        /// Small enough for half a screen, large enough for the toolbar.
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 640, height: 400 }
+        }
+
         /// CEF has just reset per-view colors; restyle once it has finished.
         fn on_theme_changed(&self, _view: Option<&mut View>) {
             tasks::action(Action::Restyle);
@@ -216,6 +221,20 @@ wrap_window_delegate! {
 
         fn window_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
+        }
+
+        // CEF's own default is yes, but these bindings answer no (0) for any
+        // method not written here, which left the window a fixed size.
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
         }
     }
 }

@@ -149,8 +149,22 @@ fn page_tweaks_follow_the_settings() {
     assert_eq!(t.scripts, vec!["nav_lock", "hd_video"]);
     assert!(t.hide.contains(&"#comments".to_string()));
     assert!(!t.hide.contains(&"ytd-reel-shelf-renderer".to_string()), "shorts allowed");
+    assert!(t.hide.contains(&"ytd-mini-guide-entry-renderer[aria-label=\"Shorts\"]".to_string()), "but not the Shorts feed");
     let own = p.page_tweaks("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true).unwrap();
     assert!(!own.hide.contains(&"#comments".to_string()), "comments on the child's own channel");
+    // Shorts off: hidden, except on the child's own channel, where only other
+    // channels' suggestions (recommendations, the Shorts feed) stay hidden.
+    let off = Policy::from_json(r#"{"youtube": {"allowed_channels": ["@good"], "managed_channels": ["@mine"]}}"#).unwrap();
+    let theirs = off.page_tweaks("https://www.youtube.com/@good/shorts", false).unwrap().hide;
+    assert!(theirs.contains(&"yt-tab-shape[tab-title=\"Shorts\"]".to_string()));
+    assert!(theirs.contains(&"a[href^=\"/shorts\"]".to_string()));
+    let mine = off.page_tweaks("https://www.youtube.com/@mine/shorts", true).unwrap().hide;
+    for shown in ["yt-tab-shape[tab-title=\"Shorts\"]", "a[href^=\"/shorts\"]", "ytd-reel-shelf-renderer", "#comments"] {
+        assert!(!mine.contains(&shown.to_string()), "{shown} is shown on the child's own channel");
+    }
+    for hidden in ["#related", ".ytp-endscreen-content", "ytd-mini-guide-entry-renderer[aria-label=\"Shorts\"]"] {
+        assert!(mine.contains(&hidden.to_string()), "{hidden} stays hidden on the child's own channel");
+    }
     assert_eq!(p.page_tweaks("https://studio.youtube.com/", false), None);
     assert_eq!(p.page_tweaks("https://en.wikipedia.org/", false), None);
     // Without channel lists there is no navigation lock; HD is always asked for.

@@ -109,10 +109,6 @@ impl Site {
         }
         RouteMatch::default()
     }
-
-    pub fn lookup_for(&self, provider: Provider) -> Option<&Lookup> {
-        self.lookups.values().find(|l| l.provider == provider)
-    }
 }
 
 /// `"Videos from {owner} …"` with each `{name}` replaced.

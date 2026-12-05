@@ -82,6 +82,10 @@ rules:
     deny: YouTube is not on the list of allowed websites.
 
   # These switches apply even when YouTube is an ordinary allowed website.
+  # The child's own Shorts are never turned off, only other channels' Shorts.
+  - route: shorts
+    when: not allow_shorts and runs_channel
+    check: own_short
   - route: shorts
     when: not allow_shorts
     deny: YouTube Shorts are turned off.
@@ -137,6 +141,11 @@ lookups:
     key: video
     allow_if: owner in [allowed_channels, managed_channels]
     deny: Videos from {owner} are not on the approved list.
+  own_short:
+    provider: youtube_video
+    key: video
+    allow_if: owner in [managed_channels]
+    deny: Shorts from {owner} are turned off. Only your own Shorts can be watched.
   channel:
     provider: youtube_channel   # built in: a handle's channel ID (needs the API key)
     key: handle
@@ -144,7 +153,8 @@ lookups:
     deny: This YouTube channel is not on the approved list.
 
 # Changes made to allowed pages. Hiding is cosmetic: whatever is clicked still
-# goes through the rules above. own_channel_page: a page of the child's channel.
+# goes through the rules above. own_channel_page: a page or video of the child's
+# own channel, where only suggestions of other channels' videos are hidden.
 page:
   skip_hosts: [studio.youtube.com, accounts.youtube.com, accounts.google.com, accounts.google.co.il]
   scripts:
@@ -159,13 +169,17 @@ page:
   hide:
     - when: not allow_comments and not own_channel_page
       css: [ytd-comments, "#comments", ytm-comment-section-renderer, ytd-comments-entry-point-header-renderer]
-    - when: not allow_shorts
+    # The Shorts feed is mostly other channels' Shorts (blocked when YouTube is
+    # limited to channels): hidden everywhere.
+    - when: restricted or not allow_shorts
+      css:
+        - ytd-guide-entry-renderer:has(a[title="Shorts"])
+        - ytd-mini-guide-entry-renderer[aria-label="Shorts"]
+    - when: not allow_shorts and not own_channel_page
       css:
         - ytd-reel-shelf-renderer
         - ytd-rich-shelf-renderer[is-shorts]
         - a[href^="/shorts"]
-        - ytd-guide-entry-renderer:has(a[title="Shorts"])
-        - ytd-mini-guide-entry-renderer[aria-label="Shorts"]
         - yt-tab-shape[tab-title="Shorts"]
     - when: not allow_search
       css: [ytd-searchbox, yt-searchbox, "#search-icon-legacy", "ytd-masthead #center"]

@@ -20,6 +20,14 @@ fn denied(v: Verdict) -> bool {
     matches!(v, Verdict::Deny(_))
 }
 
+const WATCH: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+const SHORT: &str = "https://www.youtube.com/shorts/dQw4w9WgXcQ";
+
+/// The verdict for a video once its channel is known.
+fn video_verdict(p: &Policy, info: &ChannelInfo) -> Verdict {
+    p.evaluate_known(WATCH, MAIN, info)
+}
+
 // ---- validation ---------------------------------------------------------------
 
 #[test]
@@ -159,6 +167,10 @@ fn youtube_flags_allow_search_and_shorts() {
         p.evaluate("https://www.youtube.com/shorts/dQw4w9WgXcQ", MAIN),
         Verdict::CheckVideo("dQw4w9WgXcQ".into())
     );
+    // With channel lists, only the approved channels' Shorts.
+    let channel = |h: &str| ChannelInfo { handle: Some(h.into()), ..Default::default() };
+    assert_eq!(p.evaluate_known(SHORT, MAIN, &channel("@good")), Verdict::Allow);
+    assert!(denied(p.evaluate_known(SHORT, MAIN, &channel("@other"))));
 }
 
 #[test]
@@ -176,10 +188,10 @@ fn video_verdict_matches_id_or_handle() {
     let by_id = ChannelInfo { id: Some("UCxxxxxxxxxxxxxxxxxxxxxx".into()), ..Default::default() };
     let by_handle = ChannelInfo { handle: Some("@GoodChannel".into()), ..Default::default() };
     let other = ChannelInfo { id: Some("UCyyyyyyyyyyyyyyyyyyyyyy".into()), handle: Some("@x".into()), title: Some("X".into()) };
-    assert_eq!(p.video_verdict(&by_id), Verdict::Allow);
-    assert_eq!(p.video_verdict(&by_handle), Verdict::Allow);
-    assert!(denied(p.video_verdict(&other)));
-    assert!(denied(p.video_verdict(&ChannelInfo::default())));
+    assert_eq!(video_verdict(&p, &by_id), Verdict::Allow);
+    assert_eq!(video_verdict(&p, &by_handle), Verdict::Allow);
+    assert!(denied(video_verdict(&p, &other)));
+    assert!(denied(video_verdict(&p, &ChannelInfo::default())));
 }
 
 #[test]
@@ -203,9 +215,17 @@ fn managed_channels_unlock_signin_studio_and_comments() {
 
     let mine = ChannelInfo { handle: Some("@mine".into()), ..Default::default() };
     let good = ChannelInfo { handle: Some("@good".into()), ..Default::default() };
-    assert_eq!(p.video_verdict(&mine), Verdict::Allow, "own videos are watchable");
+    assert_eq!(video_verdict(&p, &mine), Verdict::Allow, "own videos are watchable");
     assert!(p.channel_managed(&mine));
     assert!(!p.channel_managed(&good), "approved is not the same as owned");
+
+    // Shorts are off, except the child's own.
+    assert_eq!(v(SHORT), Verdict::CheckVideo("dQw4w9WgXcQ".into()));
+    assert_eq!(p.evaluate_known(SHORT, MAIN, &mine), Verdict::Allow, "own Shorts are watchable");
+    assert!(denied(p.evaluate_known(SHORT, MAIN, &good)), "an approved channel's Shorts stay off");
+    let theirs = p.evaluate_known(SHORT, MAIN, &ChannelInfo { title: Some("Other".into()), ..Default::default() });
+    assert_eq!(theirs, Verdict::Deny("Shorts from Other are turned off. Only your own Shorts can be watched.".into()));
+    assert_eq!(p.evaluate_known(WATCH, MAIN, &good), Verdict::Allow, "the Shorts check is only for Shorts");
 
     // Without managed channels none of this is reachable.
     let b = base();
@@ -257,10 +277,11 @@ fn channel_ids_resolve_handle_pages_and_labels_grant_nothing() {
     // A handle page can't be judged from the handle alone: resolve it to an ID.
     assert_eq!(p.evaluate("https://www.youtube.com/@TED/videos", MAIN), Verdict::CheckChannel("@ted".into()));
     let resolved = |cid: &str| ChannelInfo { id: Some(cid.into()), handle: Some("@ted".into()), title: None };
-    assert_eq!(p.channel_verdict(&resolved(id)), Verdict::Allow);
-    assert!(denied(p.channel_verdict(&resolved("UCxxxxxxxxxxxxxxxxxxxxxx"))), "same handle, other channel");
+    let page = "https://www.youtube.com/@TED/videos";
+    assert_eq!(p.evaluate_known(page, MAIN, &resolved(id)), Verdict::Allow);
+    assert!(denied(p.evaluate_known(page, MAIN, &resolved("UCxxxxxxxxxxxxxxxxxxxxxx"))), "same handle, other channel");
     // The label is display only.
-    assert!(denied(p.video_verdict(&ChannelInfo { handle: Some("@ted".into()), ..Default::default() })));
+    assert!(denied(video_verdict(&p, &ChannelInfo { handle: Some("@ted".into()), ..Default::default() })));
     assert_eq!(p.youtube.label(id), "@ted");
     assert_eq!(p.evaluate(&format!("https://www.youtube.com/channel/{id}"), MAIN), Verdict::Allow);
     // Handle-only lists keep working without lookups.

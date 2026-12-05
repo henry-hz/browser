@@ -26,12 +26,12 @@ pub enum FrameKind {
 pub enum Verdict {
     Allow,
     Deny(String),
-    /// Allowed only if this video belongs to an approved channel; resolve it with
-    /// the `youtube` crate, then call [`Policy::video_verdict`].
+    /// Decided by the channel that uploaded this video: resolve it with the
+    /// `youtube` crate, then call [`Policy::evaluate_known`].
     CheckVideo(String),
     /// A channel page reached by `@handle` while the lists name channels by ID:
-    /// resolve the handle to its ID, then call [`Policy::channel_verdict`]. (A handle
-    /// can be renamed or taken over; the ID cannot.)
+    /// resolve the handle to its ID, then call [`Policy::evaluate_known`]. (A
+    /// handle can be renamed or taken over; the ID cannot.)
     CheckChannel(String),
 }
 
@@ -111,10 +111,18 @@ impl Policy {
 
     /// [`Policy::evaluate`] at `now`, minutes since local midnight.
     pub fn evaluate_at(&self, url: &str, frame: FrameKind, now: u16) -> Verdict {
-        self.evaluate_depth(url, frame, 0, now)
+        self.evaluate_depth(url, frame, 0, now, None)
     }
 
-    fn evaluate_depth(&self, url: &str, frame: FrameKind, depth: u8, now: u16) -> Verdict {
+    /// The final verdict for `url` once the channel its check asked about is
+    /// known: the rules run again, and the lookup named by the rule that decides
+    /// judges `owner` (a URL's rules can name different lookups, e.g. one for
+    /// videos and one for Shorts).
+    pub fn evaluate_known(&self, url: &str, frame: FrameKind, owner: &ChannelInfo) -> Verdict {
+        self.evaluate_depth(url, frame, 0, now_minute(), Some(owner))
+    }
+
+    fn evaluate_depth(&self, url: &str, frame: FrameKind, depth: u8, now: u16, owner: Option<&ChannelInfo>) -> Verdict {
         let Ok(parsed) = Url::parse(url) else {
             return deny("That address is not valid.");
         };
@@ -143,16 +151,20 @@ impl Policy {
             return deny("That address has no host.");
         }
         match self.engine.set.site_for(&host) {
-            Some((i, site)) => self.evaluate_site(site, &self.engine.data[i], &parsed, &host, frame, depth, now),
+            Some((i, site)) => {
+                let ctx = Ctx { frame, depth, now, owner };
+                self.evaluate_site(site, &self.engine.data[i], &parsed, &host, ctx)
+            }
             None => self.websites_verdict(&host, now),
         }
     }
 
     /// The site file's rules, in order; the first that applies decides.
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_site(&self, site: &Site, data: &SiteData, url: &Url, host: &str, frame: FrameKind, depth: u8, now: u16) -> Verdict {
+    fn evaluate_site(&self, site: &Site, data: &SiteData, url: &Url, host: &str, ctx: Ctx<'_>) -> Verdict {
+        let Ctx { frame, depth, now, owner } = ctx;
         let m = site.route(url, host);
-        let env = SiteEnv { policy: self, data, host, captures: &m.captures, owner: None, own_page: false, now };
+        // `owner` is only seen by lookups' `allow_if`: rule conditions can't name it.
+        let env = SiteEnv { policy: self, data, host, captures: &m.captures, owner, own_page: false, now };
         let capture = |name: &str| m.get(name).map(str::to_string);
         for rule in &site.rules {
             let applies = (rule.hosts.is_empty() || host_in(host, &rule.hosts))
@@ -168,45 +180,27 @@ impl Policy {
                 Action::Follow(param) => {
                     let target = url.query_pairs().find(|(k, _)| k == param.as_str()).map(|(_, v)| v.into_owned());
                     match target {
-                        Some(t) if depth == 0 => self.evaluate_depth(&t, frame, 1, now),
+                        Some(t) if depth == 0 => self.evaluate_depth(&t, frame, 1, now, owner),
                         _ => deny("That link could not be checked."),
                     }
                 }
                 Action::Check(name) => {
                     let lookup = &site.lookups[name];
-                    match (m.get(&lookup.key), lookup.provider) {
-                        (Some(k), Provider::YoutubeVideo) => Verdict::CheckVideo(k.to_string()),
-                        (Some(k), Provider::YoutubeChannel) => Verdict::CheckChannel(k.to_string()),
-                        (None, _) => deny(site.otherwise.clone()),
+                    match (m.get(&lookup.key), lookup.provider, owner) {
+                        (None, _, _) => deny(site.otherwise.clone()),
+                        // The lookup has answered: its `allow_if` decides.
+                        (Some(_), _, Some(_)) if lookup.allow_if.eval(&env) => Verdict::Allow,
+                        (Some(_), _, Some(info)) => {
+                            let name = info.title.clone().or_else(|| info.handle.clone()).unwrap_or_else(|| "this channel".into());
+                            deny(render(&lookup.deny, |_| Some(name.clone())))
+                        }
+                        (Some(k), Provider::YoutubeVideo, None) => Verdict::CheckVideo(k.to_string()),
+                        (Some(k), Provider::YoutubeChannel, None) => Verdict::CheckChannel(k.to_string()),
                     }
                 }
             };
         }
         deny(site.otherwise.clone())
-    }
-
-    /// The verdict once a lookup has answered, by the site file's `allow_if`.
-    fn lookup_verdict(&self, provider: Provider, info: &ChannelInfo) -> Verdict {
-        for (i, site) in self.engine.set.sites.iter().enumerate() {
-            let Some(lookup) = site.lookup_for(provider) else { continue };
-            let env = SiteEnv { policy: self, data: &self.engine.data[i], host: "", captures: &[], owner: Some(info), own_page: false, now: 0 };
-            if lookup.allow_if.eval(&env) {
-                return Verdict::Allow;
-            }
-            let name = info.title.clone().or_else(|| info.handle.clone()).unwrap_or_else(|| "this channel".into());
-            return deny(render(&lookup.deny, |_| Some(name.clone())));
-        }
-        deny("No site file says how to check this.")
-    }
-
-    /// Verdict for a channel page once its channel is known.
-    pub fn channel_verdict(&self, info: &ChannelInfo) -> Verdict {
-        self.lookup_verdict(Provider::YoutubeChannel, info)
-    }
-
-    /// Verdict for a video once its channel is known.
-    pub fn video_verdict(&self, info: &ChannelInfo) -> Verdict {
-        self.lookup_verdict(Provider::YoutubeVideo, info)
     }
 
     /// The route and captured parts of `url`, if a site file covers it.
@@ -241,6 +235,18 @@ impl Policy {
             hide: site.hide.iter().filter(|(w, _)| on(w)).flat_map(|(_, css)| css.iter().cloned()).collect(),
         })
     }
+}
+
+/// What one evaluation is about, besides the URL.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    frame: FrameKind,
+    /// Redirects followed so far (only one is).
+    depth: u8,
+    /// Minutes since local midnight, for category hours.
+    now: u16,
+    /// The channel a lookup found, when evaluating again with it known.
+    owner: Option<&'a ChannelInfo>,
 }
 
 /// Changes to an allowed page, from its site file.

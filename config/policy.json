@@ -28,18 +28,27 @@
   },
   "youtube": {
     "allowed_channels": [
-      "@khanacademy"
+      "@khanacademy",
+      "@wibmerfabio",
+      "UCHOtaAJCOBDUWIcL4372D9A",
+      "@itamar180",
+      "UC8ufHU2aAckB1C2cTI4V48Q",
+      "@redbullbike",
+      "UCXqlds5f7B2OOs9vQuevl4A"
     ],
     "managed_channels": [
       "@yossimtbbike",
       "UCOXGgldOF5036TIdAhisLKg"
     ],
     "allow_search": false,
-    "allow_shorts": false,
+    "allow_shorts": true,
     "allow_comments": false,
     "allow_recommendations": false,
     "channel_labels": {
-      "UCOXGgldOF5036TIdAhisLKg": "@yossimtbbike"
+      "UCOXGgldOF5036TIdAhisLKg": "@yossimtbbike",
+      "UCHOtaAJCOBDUWIcL4372D9A": "@wibmerfabio",
+      "UC8ufHU2aAckB1C2cTI4V48Q": "@itamar180",
+      "UCXqlds5f7B2OOs9vQuevl4A": "@redbullbike"
     }
   },
   "downloads": false,

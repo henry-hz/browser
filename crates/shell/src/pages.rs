@@ -403,7 +403,7 @@ fn layout(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
          <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Exo+2:wght@400;600;700&display=swap\">\
-         <style>{CSS}</style></head><body><div class=sky></div><div class=floor></div><div class=scan></div>\
+         <style>{CSS}</style></head><body><div class=sky></div>\
          <header class=hud><span class=logo>◈ Safe·Browser</span><span class=clock id=clock></span></header>\
          <main>{}</main><script>{HUD_JS}</script></body></html>",
         esc(title),

@@ -59,7 +59,7 @@ pub fn before_browse(browser: &Browser, frame: &Frame, url: &str) -> bool {
     if kind == FrameKind::Sub && studio_subframe(browser, url) {
         return false;
     }
-    let verdict = match cached_verdict(s.policy().evaluate(url, kind)) {
+    let verdict = match cached_verdict(url, kind, s.policy().evaluate(url, kind)) {
         Ok(v) => v,
         Err(lookup) => {
             // Unknown channel: cancel now, resolve off-thread, then retry or block.
@@ -88,21 +88,16 @@ enum Lookup {
     Channel(String),
 }
 
-/// Turn "check the channel" verdicts into a final one from the cache, or say
-/// which lookup is needed.
-fn cached_verdict(verdict: Verdict) -> Result<Verdict, Lookup> {
+/// Turn a "check the channel" verdict for `url` into a final one from the
+/// cache, or say which lookup is needed.
+fn cached_verdict(url: &str, kind: FrameKind, verdict: Verdict) -> Result<Verdict, Lookup> {
     let s = state::get();
-    match verdict {
-        Verdict::CheckVideo(id) => match s.resolver.cached(&id) {
-            Some(info) => Ok(s.policy().video_verdict(&info)),
-            None => Err(Lookup::Video(id)),
-        },
-        Verdict::CheckChannel(handle) => match s.resolver.cached_channel(&handle) {
-            Some(info) => Ok(s.policy().channel_verdict(&info)),
-            None => Err(Lookup::Channel(handle)),
-        },
-        v => Ok(v),
-    }
+    let info = match verdict {
+        Verdict::CheckVideo(id) => s.resolver.cached(&id).ok_or(Lookup::Video(id))?,
+        Verdict::CheckChannel(handle) => s.resolver.cached_channel(&handle).ok_or(Lookup::Channel(handle))?,
+        v => return Ok(v),
+    };
+    Ok(s.policy().evaluate_known(url, kind, &info))
 }
 
 /// Main-frame URL changed, including in-page changes that `before_browse` misses.
@@ -111,7 +106,7 @@ fn cached_verdict(verdict: Verdict) -> Result<Verdict, Lookup> {
 pub fn address_changed(browser: &Browser, url: &str) {
     let s = state::get();
     let id = browser.identifier();
-    match cached_verdict(s.policy().evaluate(url, FrameKind::Main)) {
+    match cached_verdict(url, FrameKind::Main, s.policy().evaluate(url, FrameKind::Main)) {
         Err(_) => tasks::load(id, None, url.to_string()),
         Ok(Verdict::Deny(reason)) => {
             history::blocked(id, url, &reason);
@@ -128,16 +123,12 @@ pub fn address_changed(browser: &Browser, url: &str) {
 fn spawn_check(browser_id: i32, frame: Option<String>, url: String, lookup: Lookup) {
     std::thread::spawn(move || {
         let s = state::get();
+        let kind = if frame.is_some() { FrameKind::Sub } else { FrameKind::Main };
         let (result, what) = match &lookup {
-            Lookup::Video(id) => (
-                s.resolver.resolve(id).map(|i| s.policy().video_verdict(&i)),
-                "Could not check which channel this video is from",
-            ),
-            Lookup::Channel(h) => (
-                s.resolver.resolve_channel(h).map(|i| s.policy().channel_verdict(&i)),
-                "Could not check this YouTube channel",
-            ),
+            Lookup::Video(id) => (s.resolver.resolve(id), "Could not check which channel this video is from"),
+            Lookup::Channel(h) => (s.resolver.resolve_channel(h), "Could not check this YouTube channel"),
         };
+        let result = result.map(|info| s.policy().evaluate_known(&url, kind, &info));
         let reason = match result {
             Ok(Verdict::Allow) => None,
             Ok(Verdict::Deny(reason)) => Some(reason),
