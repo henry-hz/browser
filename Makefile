@@ -210,8 +210,24 @@ help:
 
 # ---- development ---------------------------------------------------------------
 
+# `make run` needs target/bundle/chrome-sandbox owned by root with the setuid bit
+# (sudo chown root:root …; sudo chmod 4755 …, once). The bundler can't overwrite
+# that file, so it is set aside while bundling and put back if CEF's copy is the same.
+SANDBOX := target/bundle/chrome-sandbox
+SANDBOX_KEPT := target/chrome-sandbox.root
+
 build:
-	cargo run -q -p bundle
+	@if [ -u $(SANDBOX) ]; then mv -f $(SANDBOX) $(SANDBOX_KEPT); fi
+	@cargo run -q -p bundle; status=$$?; \
+	if [ -f $(SANDBOX_KEPT) ]; then \
+		if [ $$status -ne 0 ] || cmp -s $(SANDBOX_KEPT) $(SANDBOX); then \
+			mv -f $(SANDBOX_KEPT) $(SANDBOX); \
+		else \
+			rm -f $(SANDBOX_KEPT); \
+			echo "CEF's chrome-sandbox changed; for make run: sudo chown root:root $(SANDBOX) && sudo chmod 4755 $(SANDBOX)"; \
+		fi; \
+	fi; \
+	exit $$status
 	cargo build -q -p safe-browser-admin
 
 run: build
