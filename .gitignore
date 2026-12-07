@@ -1,2 +1,2 @@
-/target
-/config/youtube-api-key
+.env
+.DS_Store

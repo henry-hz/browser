@@ -1,0 +1,12 @@
+# Python CLI tools driven by the Rust binary. Managed by uv: `make setup`.
+[project]
+name = "musicsync-tools"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    # `default` pulls yt-dlp-ejs (YouTube JS challenges), `deno` is the JS runtime it needs.
+    "yt-dlp[default,deno]>=2026.11.23",
+]
+
+[tool.uv]
+package = false
