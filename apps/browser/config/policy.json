@@ -2,7 +2,9 @@
   "default_policy": "deny",
   "allowed_domains": [
     "mail.google.com",
-    "gmail.com"
+    "gmail.com",
+    "accounts.google.com",
+    "accounts.google.co.il"
   ],
   "blocked_domains": [],
   "categories": {
