@@ -31,6 +31,8 @@ pub enum Status {
     Downloaded,
     /// In the bucket.
     Uploaded,
+    /// Was in the bucket and has been deleted from it; not uploaded again.
+    Removed,
     /// No search result matched the library duration.
     NotFound,
     /// The last attempt failed; see `error`.
@@ -38,12 +40,13 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 5] = [
+    pub const ALL: [Status; 6] = [
         Status::Uploaded,
         Status::Downloaded,
         Status::Pending,
         Status::NotFound,
         Status::Failed,
+        Status::Removed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,6 +54,7 @@ impl Status {
             Status::Pending => "pending",
             Status::Downloaded => "downloaded",
             Status::Uploaded => "uploaded",
+            Status::Removed => "removed",
             Status::NotFound => "not-found",
             Status::Failed => "failed",
         }
@@ -74,6 +78,9 @@ pub struct Entry {
     pub downloaded_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_at: Option<String>,
+    /// When the track was first seen to be gone from the bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     /// The YouTube page the audio came from.
@@ -98,6 +105,7 @@ impl Entry {
             status: Status::Pending,
             downloaded_at: None,
             uploaded_at: None,
+            removed_at: None,
             bytes: None,
             source: None,
             error: None,
@@ -112,6 +120,8 @@ impl Entry {
             self.error = None;
             self.error_at = None;
             Status::Uploaded
+        } else if self.removed_at.is_some() {
+            Status::Removed
         } else if self.downloaded_at.is_some() {
             Status::Downloaded
         } else if self.error.is_some() && matches!(self.status, Status::NotFound | Status::Failed) {
@@ -130,6 +140,8 @@ pub struct Summary {
     pub pending: usize,
     pub not_found: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub removed: usize,
 }
 
 impl Summary {
@@ -140,6 +152,7 @@ impl Summary {
             Status::Uploaded => self.uploaded,
             Status::NotFound => self.not_found,
             Status::Failed => self.failed,
+            Status::Removed => self.removed,
         }
     }
 }
@@ -148,8 +161,14 @@ impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} uploaded, {} downloaded only, {} pending, {} not found, {} failed (of {})",
-            self.uploaded, self.downloaded, self.pending, self.not_found, self.failed, self.total
+            "{} uploaded, {} downloaded only, {} pending, {} not found, {} failed, {} removed (of {})",
+            self.uploaded,
+            self.downloaded,
+            self.pending,
+            self.not_found,
+            self.failed,
+            self.removed,
+            self.total
         )
     }
 }
@@ -161,6 +180,9 @@ struct Document {
     library: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    /// The last bucket checked, kept across runs with a local destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket: Option<String>,
     #[serde(default)]
     updated_at: String,
     #[serde(default)]
@@ -259,10 +281,17 @@ impl Manifest {
     /// ignored for a local destination) and the files in the local folder.
     pub fn reconcile(&mut self, layout: Layout, remote_keys: &HashSet<String>, destination: &str) {
         let now = now();
+        // Only the same bucket can tell that something was deleted from it.
+        let same_bucket = self.doc.bucket.as_deref() == Some(destination);
         for entry in &mut self.doc.tracks {
             if let Some(prefix) = &layout.remote_prefix {
-                let key = format!("{prefix}{}", entry.path);
-                observe(&mut entry.uploaded_at, remote_keys.contains(&key), &now);
+                let exists = remote_keys.contains(&format!("{prefix}{}", entry.path));
+                if exists || !same_bucket {
+                    entry.removed_at = None;
+                } else if entry.uploaded_at.is_some() {
+                    entry.removed_at = Some(now.clone());
+                }
+                observe(&mut entry.uploaded_at, exists, &now);
             }
             let local = layout.local_dir.join(&entry.path);
             observe(&mut entry.downloaded_at, local.is_file(), &now);
@@ -271,12 +300,15 @@ impl Manifest {
             }
             entry.settle();
         }
+        if layout.remote_prefix.is_some() {
+            self.doc.bucket = Some(destination.to_owned());
+        }
         self.doc.destination = Some(destination.to_owned());
         self.layout = Some(layout);
     }
 
-    /// Whether a sync still has to process this track.
-    pub fn needs_work(&self, id: u64, retry_not_found: bool) -> bool {
+    /// Whether an upload still has to process this track.
+    pub fn needs_work(&self, id: u64, retry_not_found: bool, retry_removed: bool) -> bool {
         let Some(entry) = self.entry(id) else {
             return true;
         };
@@ -284,7 +316,9 @@ impl Manifest {
             Some(false) => entry.downloaded_at.is_some() || entry.uploaded_at.is_some(),
             _ => entry.uploaded_at.is_some(),
         };
-        !done && (retry_not_found || entry.status != Status::NotFound)
+        !done
+            && (retry_not_found || entry.status != Status::NotFound)
+            && (retry_removed || entry.removed_at.is_none())
     }
 
     /// Records what a sync did with a track, and what is now on disk.
@@ -304,6 +338,7 @@ impl Manifest {
             Outcome::Uploaded { bytes, source, .. } => {
                 if remote {
                     entry.uploaded_at = Some(now.clone());
+                    entry.removed_at = None;
                 }
                 entry.bytes = Some(*bytes);
                 if source.is_some() {
@@ -374,6 +409,7 @@ impl Manifest {
                 Status::Uploaded => s.uploaded += 1,
                 Status::NotFound => s.not_found += 1,
                 Status::Failed => s.failed += 1,
+                Status::Removed => s.removed += 1,
             }
         }
         s
@@ -490,10 +526,10 @@ mod tests {
             [Status::Uploaded, Status::Downloaded, Status::Pending]
         );
         assert_eq!(m.entries()[1].bytes, Some(5));
-        assert!(!m.needs_work(1, false));
-        assert!(m.needs_work(2, false));
-        assert!(m.needs_work(3, false));
-        assert!(m.needs_work(99, false));
+        assert!(!m.needs_work(1, false, false));
+        assert!(m.needs_work(2, false, false));
+        assert!(m.needs_work(3, false, false));
+        assert!(m.needs_work(99, false, false));
     }
 
     #[test]
@@ -504,8 +540,8 @@ mod tests {
             statuses(&m),
             [Status::Downloaded, Status::Downloaded, Status::Pending]
         );
-        assert!(!m.needs_work(2, false));
-        assert!(m.needs_work(3, false));
+        assert!(!m.needs_work(2, false, false));
+        assert!(m.needs_work(3, false, false));
     }
 
     #[test]
@@ -515,8 +551,8 @@ mod tests {
 
         m.record(3, &Outcome::NotFound);
         assert_eq!(m.entries()[2].status, Status::NotFound);
-        assert!(!m.needs_work(3, false));
-        assert!(m.needs_work(3, true));
+        assert!(!m.needs_work(3, false, false));
+        assert!(m.needs_work(3, true, false));
 
         // An upload failure keeps the local copy visible and the error for review.
         m.record(2, &Outcome::Failed("timeout".into()));
@@ -535,7 +571,7 @@ mod tests {
         let b = &m.entries()[1];
         assert_eq!(b.status, Status::Uploaded);
         assert!(b.error.is_none() && b.uploaded_at.is_some());
-        assert!(!m.needs_work(2, false));
+        assert!(!m.needs_work(2, false, false));
     }
 
     #[test]
@@ -554,6 +590,27 @@ mod tests {
         reloaded.set_library(Path::new("Library.xml"), &f.tracks[1..], "mp3");
         assert_eq!(reloaded.entries().len(), 2);
         assert_eq!(reloaded.entries()[1].error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn tracks_deleted_from_the_bucket_are_not_uploaded_again() {
+        let f = Fixture::new();
+        let mut m = f.manifest(true);
+        let layout = m.layout.clone().unwrap();
+
+        // Gone from the bucket, though the local copy is still there.
+        m.reconcile(layout.clone(), &HashSet::new(), "test");
+        assert_eq!(m.entries()[0].status, Status::Removed);
+        assert!(!m.needs_work(1, false, false));
+        assert!(m.needs_work(1, false, true));
+
+        // Still remembered on the next run.
+        m.reconcile(layout.clone(), &HashSet::new(), "test");
+        assert_eq!(m.entries()[0].status, Status::Removed);
+
+        // Another bucket says nothing about deletions.
+        m.reconcile(layout, &HashSet::new(), "elsewhere");
+        assert!(m.needs_work(1, false, false));
     }
 
     #[test]

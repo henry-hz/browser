@@ -6,9 +6,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::format::AudioFormat;
 use crate::manifest::Status;
 
-/// Download the songs of an Apple Music library export with yt-dlp and upload them
-/// to Cloudflare R2, several tracks in parallel. Progress is kept in a track list,
-/// so any run can be stopped and continued later.
+/// Keep a music folder in step with a Cloudflare R2 bucket (`sync`), and fill the
+/// bucket from an Apple Music library export with yt-dlp (`upload`).
 #[derive(Debug, Parser)]
 #[command(version)]
 pub struct Cli {
@@ -45,8 +44,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Download and store the tracks not done yet, continuing where the last run stopped
-    Sync(SyncArgs),
+    /// Make the music folder match the bucket. Never changes the bucket
+    Sync(MirrorArgs),
+    /// Download the library's tracks not done yet from YouTube and upload them to the bucket
+    Upload(UploadArgs),
     /// Rebuild the track list from the library, the bucket and the local folder (no downloads)
     Scan(StorageArgs),
     /// Show the track list: totals per status, or the tracks with one status
@@ -68,6 +69,30 @@ pub struct Selection {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Args)]
+pub struct MirrorArgs {
+    /// Folder to keep in step with the bucket
+    #[arg(long, default_value_os_t = music_dir())]
+    pub out_dir: PathBuf,
+
+    /// Key prefix (folder) inside the R2 bucket, e.g. "music"
+    #[arg(long, default_value = "", env = "R2_PREFIX")]
+    pub prefix: String,
+
+    /// Files downloaded in parallel
+    #[arg(short, long, default_value = "5", env = "MUSICSYNC_JOBS")]
+    pub jobs: NonZeroUsize,
+
+    /// Say what would be downloaded and deleted, without doing it
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `~/Music` of whoever runs the program.
+fn music_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join("Music")
+}
+
 /// Where files go and what they are called.
 #[derive(Debug, Args)]
 pub struct StorageArgs {
@@ -77,7 +102,7 @@ pub struct StorageArgs {
 
     /// Local folder. --dest local: the destination. --dest r2: every download is
     /// kept here too, and files already here are uploaded without downloading again.
-    #[arg(long, default_value = "downloads")]
+    #[arg(long, default_value_os_t = music_dir())]
     pub out_dir: PathBuf,
 
     /// Key prefix (folder) inside the R2 bucket, e.g. "music"
@@ -89,7 +114,7 @@ pub struct StorageArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct SyncArgs {
+pub struct UploadArgs {
     #[command(flatten)]
     pub selection: Selection,
 
@@ -103,6 +128,10 @@ pub struct SyncArgs {
     /// Search again for tracks marked not-found (skipped by default)
     #[arg(long)]
     pub retry_not_found: bool,
+
+    /// Upload again tracks that were deleted from the bucket (skipped by default)
+    #[arg(long)]
+    pub retry_removed: bool,
 
     /// Max difference in seconds between the library duration and a search result
     #[arg(long, default_value_t = 15, value_name = "SECS")]

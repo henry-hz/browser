@@ -1,36 +1,63 @@
 # musicsync
 
-Downloads the songs listed in an Apple Music library export (`Library.xml`) with
-[yt-dlp](https://github.com/yt-dlp/yt-dlp), tags them with your library's metadata, and
-uploads them to a Cloudflare R2 bucket, several tracks at a time.
+Two jobs:
+
+- `sync`: keeps `~/Music` in step with a Cloudflare R2 bucket.
+- `upload`: fills the bucket. It downloads the songs listed in an Apple Music library export
+  (`Library.xml`) with [yt-dlp](https://github.com/yt-dlp/yt-dlp), tags them with your
+  library's metadata and uploads them, several tracks at a time.
 
 ## Setup
 
-Requires Rust, [uv](https://docs.astral.sh/uv/) and ffmpeg (`brew install ffmpeg`).
-yt-dlp and deno (which yt-dlp needs for YouTube) are installed by uv from `uv.lock`.
+Requires Rust. `upload` also needs [uv](https://docs.astral.sh/uv/) and ffmpeg; yt-dlp and
+deno (which yt-dlp needs for YouTube) are installed by uv from `uv.lock`.
+
+The R2 credentials live in `.env` in the repository root:
 
 ```bash
-make setup                 # uv sync + cargo build --release
-cp .env.example .env       # fill in the R2 credentials
+cp ../../.env.example ../../.env   # fill in the R2 credentials
+make build                         # enough for sync
+make setup                         # upload: uv sync + build
 ```
+
+The program reads that file from any working directory. Its location is fixed when the
+program is built; variables already in the environment win.
+
+## Sync: R2 → ~/Music
+
+```bash
+make sync DRY=1    # show what would change
+make sync          # do it
+```
+
+| What happened | What `sync` does |
+|---|---|
+| Added or replaced in R2 | Downloads it |
+| Deleted in R2 | Deletes it from `~/Music` |
+| Deleted from `~/Music` | Downloads it again; R2 is never changed |
+| A file of your own in `~/Music` | Leaves it alone |
+
+`~/Music` is the home folder of whoever runs it (`OUT=<folder>` to change). Only files
+recorded in `~/Music/.musicsync-mirror.json` as coming from the bucket are ever deleted, so
+a song removed from R2 before the first `sync` stays. An empty bucket listing deletes nothing.
+
+## Upload: library → R2
 
 Export the library from Music: **File → Library → Export Library…** and save it as `Library.xml`.
 
-## Usage
-
 ```bash
 make playlists                            # playlists and their sizes
-make list PLAYLIST="Fresh Blood"          # what a sync would process
-make download LIMIT=10                    # try it locally (./downloads), no upload
-make sync                                 # everything → R2, 5 in parallel
-make sync JOBS=8 PLAYLIST="Kodesh" PREFIX=music
-make sync YTDLP_ARGS="--cookies-from-browser chrome"   # if YouTube asks to sign in
+make list PLAYLIST="Fresh Blood"          # what an upload would process
+make download LIMIT=10                    # try it locally, no upload
+make upload                               # everything → R2, 5 in parallel
+make upload JOBS=8 PLAYLIST="Kodesh" PREFIX=music
+make upload YTDLP_ARGS="--cookies-from-browser chrome"   # if YouTube asks to sign in
 ```
 
-Run `make help` to see every target and variable, or `target/release/musicsync sync --help` for the CLI flags.
+Run `make help` to see every target and variable, or `target/release/musicsync upload --help` for the CLI flags.
 
 - **Stop and continue any time:** every run picks up where the last one stopped (see the track list below).
-- **Local copy:** `make sync` keeps every download in `downloads/` and uploads from there, so a failed upload never costs a second download.
+- **Local copy:** `make upload` keeps every download in `~/Music` and uploads from there, so a failed upload never costs a second download.
 - **Ctrl-C:** the first stops new work and lets in-flight tracks finish. A second Ctrl-C aborts.
 - **YouTube changes break yt-dlp often:** run `make update-tools`.
 
@@ -48,8 +75,9 @@ the original names.
 | Status | Meaning |
 |---|---|
 | `pending` | Not done yet |
-| `downloaded` | In `downloads/`, not yet in the bucket |
+| `downloaded` | In `~/Music`, not yet in the bucket |
 | `uploaded` | In the bucket |
+| `removed` | Deleted from the bucket; not uploaded again unless `RESTORE=1` |
 | `not-found` | No search result matched the song's length; skipped unless `RETRY=1` |
 | `failed` | The last attempt failed; `error` says why |
 
@@ -62,9 +90,9 @@ make status SHOW=not-found   # the tracks with one status
 make scan                    # rebuild the list from the library, bucket and folder (no downloads)
 ```
 
-The list is checked against reality at the start of every sync: one listing of the bucket
+The list is checked against reality at the start of every upload: one listing of the bucket
 plus the local folder. Tracks already in the bucket are never redone, even if the list is
-deleted. During a run it is saved every 10 tracks, on Ctrl-C and at the end.
+deleted. (Deleting it does forget which tracks were `removed`.) During a run it is saved every 10 tracks, on Ctrl-C and at the end.
 
 ```json
 {
@@ -102,4 +130,5 @@ Library.xml ─► Library::select ─► Coordinator (ractor) ─┬─► Work
 | `naming.rs` | File names: transliteration table, then `deunicode`, then a kebab-case slug |
 | `downloader.rs` | yt-dlp from the uv environment. Searches YouTube Music songs first, then YouTube, and only accepts results within ±15 s of the library duration |
 | `tagger.rs` | Writes title, artist, album, track/disc numbers, year and genre from the library, keeping the cover art |
+| `mirror.rs` | `sync`: bucket → folder |
 | `storage.rs` | R2 (S3 API) or a local directory, both through `object_store` |

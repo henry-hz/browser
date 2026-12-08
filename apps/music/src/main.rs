@@ -4,6 +4,7 @@ mod downloader;
 mod format;
 mod library;
 mod manifest;
+mod mirror;
 mod naming;
 mod pipeline;
 mod report;
@@ -25,7 +26,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::actors::{Coordinator, CoordinatorArgs, CoordinatorMsg};
-use crate::cli::{Cli, Command, Destination, StatusArgs, StorageArgs, SyncArgs};
+use crate::cli::{Cli, Command, Destination, MirrorArgs, StatusArgs, StorageArgs, UploadArgs};
 use crate::downloader::YtDlp;
 use crate::library::Library;
 use crate::manifest::{Layout, Manifest, Status};
@@ -34,10 +35,13 @@ use crate::pipeline::Pipeline;
 use crate::storage::{R2Config, Storage};
 use crate::track::Track;
 
+/// The repository root's `.env`, found from any working directory.
+const ENV_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env");
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Before parsing, so `.env` values can fill `env = ...` CLI defaults.
-    let _ = dotenvy::dotenv();
+    let env_file = dotenvy::from_path(ENV_FILE);
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()
@@ -50,6 +54,13 @@ async fn main() -> ExitCode {
         .with_timer(tracing_subscriber::fmt::time::uptime())
         .init();
 
+    // A missing file is fine: the variables may come from the environment.
+    if let Err(e) = env_file
+        && !e.not_found()
+    {
+        warn!("{ENV_FILE}: {e}");
+    }
+
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
@@ -60,8 +71,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
-    if let Command::Status(args) = &cli.command {
-        return show_status(&cli.state, args);
+    // Neither needs the library.
+    match &cli.command {
+        Command::Status(args) => return show_status(&cli.state, args),
+        Command::Sync(args) => return sync(args).await,
+        _ => {}
     }
 
     let naming = Naming::load(&cli.transliterations)?;
@@ -92,10 +106,30 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             info!("{}", manifest.summary());
             info!("track list: {}", manifest.path().display());
         }
-        Command::Sync(args) => return sync(&cli, &library, args).await,
-        Command::Status(_) => unreachable!("handled above"),
+        Command::Upload(args) => return upload(&cli, &library, args).await,
+        Command::Sync(_) | Command::Status(_) => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Makes the music folder match the bucket.
+async fn sync(args: &MirrorArgs) -> Result<ExitCode> {
+    let storage = Storage::r2(R2Config::from_env()?, &args.prefix)?;
+    info!("{storage} → {}", args.out_dir.display());
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+        warn!("Ctrl-C: stopping");
+    };
+    let report = mirror::run(&storage, &args.out_dir, args.jobs.get(), args.dry_run, stop).await?;
+    let label = if args.dry_run { "dry run" } else { "done" };
+    info!("{label}: {report}");
+    Ok(if report.cancelled {
+        ExitCode::from(130)
+    } else if report.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Opens the destination and brings the track list up to date with the library,
@@ -127,14 +161,14 @@ async fn prepare(cli: &Cli, library: &Library, args: &StorageArgs) -> Result<(St
     Ok((storage, manifest))
 }
 
-async fn sync(cli: &Cli, library: &Library, args: &SyncArgs) -> Result<ExitCode> {
+async fn upload(cli: &Cli, library: &Library, args: &UploadArgs) -> Result<ExitCode> {
     let (storage, manifest) = prepare(cli, library, &args.storage).await?;
     info!("track list: {}", manifest.summary());
 
     let tracks: Vec<Track> = library
         .select(args.selection.playlist.as_deref(), None)?
         .into_iter()
-        .filter(|t| manifest.needs_work(t.id, args.retry_not_found))
+        .filter(|t| manifest.needs_work(t.id, args.retry_not_found, args.retry_removed))
         .take(args.selection.limit.unwrap_or(usize::MAX))
         .collect();
     if tracks.is_empty() {
@@ -217,7 +251,7 @@ fn show_status(state: &Path, args: &StatusArgs) -> Result<ExitCode> {
     let manifest = Manifest::load(state)?;
     if manifest.entries().is_empty() {
         println!(
-            "No track list at {} yet: run `musicsync scan` or `musicsync sync`.",
+            "No track list at {} yet: run `musicsync scan` or `musicsync upload`.",
             state.display()
         );
         return Ok(ExitCode::SUCCESS);

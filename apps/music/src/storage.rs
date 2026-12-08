@@ -14,6 +14,7 @@ use object_store::path::Path as Key;
 use object_store::{
     Attribute, Attributes, ClientOptions, ObjectStore, ObjectStoreExt, PutOptions, PutPayload,
 };
+use tokio::io::AsyncWriteExt;
 
 use crate::format::AudioFormat;
 use crate::track::Track;
@@ -28,6 +29,15 @@ pub struct Storage {
     /// Content-Type is only sent where the backend supports object attributes.
     remote: bool,
     description: String,
+}
+
+/// A file in the destination.
+#[derive(Debug, Clone)]
+pub struct Object {
+    /// Relative to the prefix, so also the path inside the local folder.
+    pub path: String,
+    pub size: u64,
+    pub e_tag: Option<String>,
 }
 
 /// Cloudflare R2 credentials, read from the environment (or `.env`).
@@ -67,7 +77,7 @@ impl R2Config {
             (endpoint, bucket, access_key_id, secret_access_key)
         else {
             bail!(
-                "missing {} (copy .env.example to .env), or use --dest local",
+                "missing {} (copy .env.example to .env in the repository root)",
                 missing.join(", ")
             );
         };
@@ -132,6 +142,67 @@ impl Storage {
             .try_collect()
             .await
             .with_context(|| format!("listing {}", self.description))
+    }
+
+    /// Every file under the prefix, with what is needed to notice a change.
+    pub async fn list_objects(&self) -> Result<Vec<Object>> {
+        let prefix = (!self.prefix.is_empty()).then(|| Key::from(self.prefix.as_str()));
+        let metas: Vec<_> = self
+            .store
+            .list(prefix.as_ref())
+            .try_collect()
+            .await
+            .with_context(|| format!("listing {}", self.description))?;
+        Ok(metas
+            .into_iter()
+            .filter_map(|meta| {
+                let path = meta.location.as_ref().strip_prefix(&self.prefix)?;
+                Some(Object {
+                    path: path.to_owned(),
+                    size: meta.size,
+                    e_tag: meta.e_tag,
+                })
+            })
+            .collect())
+    }
+
+    /// Streams `object` into `file`, which only appears once it is complete.
+    pub async fn download(&self, object: &Object, file: &Path) -> Result<()> {
+        let raw = format!("{}{}", self.prefix, object.path);
+        let key = Key::parse(&raw).with_context(|| format!("invalid object key {raw:?}"))?;
+        let parent = file.parent().context("file without a folder")?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".partial-");
+        // Temp files are private by default; music gets the usual permissions.
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        // Removed on drop unless persisted.
+        let (handle, partial) = builder.tempfile_in(parent)?.into_parts();
+        let mut out = tokio::fs::File::from_std(handle);
+
+        let failed = || format!("downloading {key}");
+        let mut stream = self
+            .store
+            .get(&key)
+            .await
+            .with_context(failed)?
+            .into_stream();
+        let mut written = 0;
+        while let Some(chunk) = stream.try_next().await.with_context(failed)? {
+            written += chunk.len() as u64;
+            out.write_all(&chunk).await.with_context(failed)?;
+        }
+        out.flush().await.with_context(failed)?;
+        if written != object.size {
+            bail!("{key}: got {written} of {} bytes", object.size);
+        }
+        partial
+            .persist(file)
+            .with_context(|| format!("saving {}", file.display()))
     }
 
     /// Fails fast on bad credentials or a missing bucket, before any download.
