@@ -26,6 +26,11 @@ LOCKDOWN  = /usr/bin/python3 -I $(CURDIR)/tools/lockdown.py
 NEXTDNS_PROFILE ?= 73984a
 LOCKED_USERS    ?= yossi
 NETLOCK_ENV = env NEXTDNS_PROFILE=$(NEXTDNS_PROFILE) LOCKED_USERS='$(LOCKED_USERS)'
+# Private settings for this machine, never in git: YOUTUBE_API_KEY=AIza… in .env
+# reaches `make run` and the admin commands here. Yossi's machine does not read
+# it: there the key is saved with `make apikey KEY=… HOST=…`.
+-include .env
+export YOUTUBE_API_KEY
 
 # The admin tool: on Yossi's machine over SSH when HOST is set, otherwise on the
 # development settings here.
