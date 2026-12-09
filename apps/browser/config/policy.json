@@ -1,0 +1,58 @@
+{
+  "default_policy": "deny",
+  "allowed_domains": [
+    "mail.google.com",
+    "gmail.com"
+  ],
+  "blocked_domains": [],
+  "categories": {
+    "educational": {
+      "hours": "07:00-22:00",
+      "sites": [
+        "khanacademy.org",
+        "grokipedia.com",
+        "brilliant.org",
+        "kolel.org",
+        "ramhal.app",
+        "synloop.app",
+        "finviz.com",
+        "hidabroot.org"
+      ]
+    },
+    "entertainment": {
+      "hours": "14:00-22:00",
+      "sites": [
+        "bhol.co.il"
+      ]
+    }
+  },
+  "youtube": {
+    "allowed_channels": [
+      "@khanacademy",
+      "@wibmerfabio",
+      "UCHOtaAJCOBDUWIcL4372D9A",
+      "@itamar180",
+      "UC8ufHU2aAckB1C2cTI4V48Q",
+      "@redbullbike",
+      "UCXqlds5f7B2OOs9vQuevl4A"
+    ],
+    "managed_channels": [
+      "@yossimtbbike",
+      "UCOXGgldOF5036TIdAhisLKg"
+    ],
+    "allow_search": false,
+    "allow_shorts": true,
+    "allow_comments": false,
+    "allow_recommendations": false,
+    "channel_labels": {
+      "UCOXGgldOF5036TIdAhisLKg": "@yossimtbbike",
+      "UCHOtaAJCOBDUWIcL4372D9A": "@wibmerfabio",
+      "UC8ufHU2aAckB1C2cTI4V48Q": "@itamar180",
+      "UCXqlds5f7B2OOs9vQuevl4A": "@redbullbike"
+    }
+  },
+  "downloads": false,
+  "devtools": false,
+  "extensions": false,
+  "daily_limit_minutes": 120
+}

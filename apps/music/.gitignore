@@ -1,0 +1,10 @@
+/target
+/fallback/
+/.venv
+/downloads
+.env
+musicsync-state.json
+musicsync-state.json.tmp
+*.log
+/Library.xml
+*.out
