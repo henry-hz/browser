@@ -1,0 +1,105 @@
+#!/bin/bash
+# mac-lock — the locked users cannot open the apps in config/lockdown-macos.txt
+# (macOS; other accounts keep them). A deny ACL for each user on each app.
+#
+#   sudo bin/mac-lock install LIST   copy this tool and LIST into place and apply;
+#                                    a LaunchDaemon re-applies it, because app
+#                                    updates replace the app and drop the block
+#   bin/mac-lock status              what is blocked now
+#   sudo bin/mac-lock remove         unblock everything and remove it all
+#
+# Settings (environment):  LOCKED_USERS="yossi"
+set -euo pipefail
+# Apple's chmod and ls: the GNU ones do not know ACLs.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+DIR="/Library/Application Support/SafeBrowser"
+TOOL="$DIR/mac-lock"
+LIST="$DIR/lockdown-macos.txt"
+USERS_FILE="$DIR/locked-users"
+LABEL=org.safebrowser.lockdown
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+
+die() { echo "mac-lock: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo $0"; }
+
+users() {
+  if [[ -n ${LOCKED_USERS:-} ]]; then echo "$LOCKED_USERS"
+  elif [[ -f $USERS_FILE ]]; then cat "$USERS_FILE"
+  else echo yossi; fi
+}
+
+# The paths listed in $1.
+entries() { sed -e 's/#.*//' -e 's/[[:space:]]*$//' "$1" | grep '^/' || true; }
+
+rule() { # user path
+  if [[ -d $2 ]]; then echo "user:$1 deny list,search"; else echo "user:$1 deny read,execute"; fi
+}
+
+blocked() { ls -lde "$2" | grep -q "user:$1 deny"; }
+
+apply() {
+  local u path failed=0
+  while IFS= read -r path; do
+    [[ -e $path ]] || continue
+    for u in $(users); do
+      blocked "$u" "$path" && continue
+      chmod +a "$(rule "$u" "$path")" "$path" || { echo "NOT blocked for $u: $path" >&2; failed=1; }
+    done
+  done < <(entries "$LIST")
+  return $failed
+}
+
+case ${1:-} in
+  install)
+    need_root
+    [[ -f ${2:-} ]] || die "usage: sudo $0 install LIST"
+    for u in $(users); do
+      id -u "$u" >/dev/null 2>&1 || die "user $u does not exist"
+      dseditgroup -o checkmember -m "$u" admin >/dev/null && die "$u is an admin and could undo this"
+    done
+    names=$(users)
+    install -d -o root -g wheel -m 755 "$DIR"
+    install -o root -g wheel -m 755 "$0" "$TOOL"
+    install -o root -g wheel -m 644 "$2" "$LIST"
+    echo "$names" >"$USERS_FILE"
+    cat >"$PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>$TOOL</string><string>apply</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>WatchPaths</key><array><string>/Applications</string></array>
+</dict></plist>
+PLIST
+    launchctl bootout system/$LABEL 2>/dev/null || true
+    launchctl bootstrap system "$PLIST"
+    apply && echo "Locked for: $names" ;;
+  apply)
+    need_root; apply ;;
+  status)
+    [[ -f $LIST ]] || die "not installed"
+    while IFS= read -r path; do
+      [[ -e $path ]] || continue
+      for u in $(users); do
+        if blocked "$u" "$path"; then echo "blocked  $u  $path"; else echo "OPEN     $u  $path"; fi
+      done
+    done < <(entries "$LIST") ;;
+  remove)
+    need_root
+    launchctl bootout system/$LABEL 2>/dev/null || true
+    if [[ -f $LIST ]]; then
+      while IFS= read -r path; do
+        [[ -e $path ]] || continue
+        for u in $(users); do
+          if blocked "$u" "$path"; then chmod -a "$(rule "$u" "$path")" "$path"; fi
+        done
+      done < <(entries "$LIST")
+    fi
+    rm -f "$PLIST" "$TOOL" "$LIST" "$USERS_FILE"
+    echo "Lockdown removed" ;;
+  *)
+    die "usage: $0 install LIST | status | remove" ;;
+esac

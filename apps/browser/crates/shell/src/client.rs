@@ -309,6 +309,14 @@ wrap_download_handler! {
 const SHIFT: u32 = 1 << 1;
 const CTRL: u32 = 1 << 2;
 const ALT: u32 = 1 << 3;
+/// The ⌘ key (macOS).
+const COMMAND: u32 = 1 << 7;
+
+/// The native key event CEF passes along, which differs by system (unused here).
+#[cfg(target_os = "linux")]
+type OsEvent<'a> = Option<&'a mut sys::XEvent>;
+#[cfg(target_os = "macos")]
+type OsEvent<'a> = *mut u8;
 
 wrap_keyboard_handler! {
     struct Keys;
@@ -318,7 +326,7 @@ wrap_keyboard_handler! {
             &self,
             browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            _os_event: Option<&mut sys::XEvent>,
+            _os_event: OsEvent,
             _is_keyboard_shortcut: Option<&mut i32>,
         ) -> i32 {
             let Some(e) = event else { return 0 };
@@ -326,13 +334,17 @@ wrap_keyboard_handler! {
                 return 0;
             }
             let m = e.modifiers;
-            let (ctrl, shift, alt) = (m & CTRL != 0, m & SHIFT != 0, m & ALT != 0);
+            // On macOS ⌘ does what Ctrl does elsewhere.
+            let primary = if cfg!(target_os = "macos") { CTRL | COMMAND } else { CTRL };
+            let (ctrl, shift, alt) = (m & primary != 0, m & SHIFT != 0, m & ALT != 0);
             let key = e.windows_key_code;
 
             // F12, Ctrl+Shift+I/J/C, Ctrl+U: developer tools and page source.
             let dev_key = key == 0x7B
                 || (ctrl && shift && matches!(key, 0x49 | 0x4A | 0x43))
-                || (ctrl && key == 0x55);
+                || (ctrl && key == 0x55)
+                // ⌘⌥I/J/C/U: the same on macOS.
+                || (cfg!(target_os = "macos") && ctrl && alt && matches!(key, 0x49 | 0x4A | 0x43 | 0x55));
             if dev_key {
                 if state::get().policy().devtools && key == 0x7B
                     && let Some(host) = browser.and_then(|b| b.host())
@@ -359,6 +371,9 @@ wrap_keyboard_handler! {
                 (false, false, 0x7A) => Action::Fullscreen,   // F11
                 (false, true, 0x25) => Action::Back,          // Alt+Left
                 (false, true, 0x27) => Action::Forward,       // Alt+Right
+                // ⌘[ and ⌘] (macOS).
+                (true, false, 0xDB) if cfg!(target_os = "macos") => Action::Back,
+                (true, false, 0xDD) if cfg!(target_os = "macos") => Action::Forward,
                 (true, false, 0x53) => return 1,              // Ctrl+S: no "save page"
                 _ => return 0,
             };

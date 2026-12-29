@@ -15,7 +15,7 @@ pub const LIME: u32 = 0xFF6CFFB0;
 pub const AMBER: u32 = 0xFFFFC23D;
 pub const RED: u32 = 0xFFFF4D6D;
 
-const FAMILY: &str = "Cantarell, DejaVu Sans";
+const FAMILY: &str = if cfg!(target_os = "macos") { "Helvetica Neue, Helvetica" } else { "Cantarell, DejaVu Sans" };
 
 pub fn font(bold: bool, px: u32) -> CefString {
     CefString::from(format!("{FAMILY}, {}{px}px", if bold { "Bold " } else { "" }).as_str())

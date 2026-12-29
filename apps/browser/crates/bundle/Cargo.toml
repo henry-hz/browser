@@ -8,3 +8,6 @@ description = "Dev tool: builds safe-browser and copies the CEF runtime next to 
 
 [dependencies]
 cef = { workspace = true, features = ["build-util"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+semver = "1"

@@ -20,6 +20,14 @@ LOG_HTML ?= target/browsing-history.html
 LOCK_FILE ?= config/lockdown.yaml
 # How root commands run on this machine (pkexec shows a password window instead).
 SUDO     ?= sudo
+UNAME    := $(shell uname)
+ifeq ($(UNAME),Darwin)
+# CEF's C++ wrapper needs Apple's compiler, not a gcc earlier in PATH.
+export CC := /usr/bin/clang
+export CXX := /usr/bin/clang++
+PREFIX   := /Applications/Safe Browser.app
+BINDIR   := /usr/local/bin
+endif
 LOCKDOWN  = /usr/bin/python3 -I $(CURDIR)/tools/lockdown.py
 # `make dns-lock`: the NextDNS profile every lookup goes to; the accounts that
 # cannot change DNS or take the machine offline (`make tailscale-lock`).
@@ -53,6 +61,17 @@ need = @test -n "$($(1))" || { echo "Usage: $(2)"; exit 1; }
 define HELP
 Safe Browser
 ============
+
+macOS (this Mac; HOST=… and the Linux-only targets below do not apply)
+  make dist                             release build in $(DIST) (as yourself)
+  sudo make install                     /Applications/Safe Browser.app, the admin tool,
+                                        settings in $(ETC) (root-owned)
+  make lock / lock-status / lock-clean  block the apps in config/lockdown-macos.txt
+                                        for $(LOCKED_USERS) (bin/mac-lock)
+  sudo make uninstall                   remove the browser (PURGE=1: settings too)
+  By hand, for $(LOCKED_USERS): Screen Time, "Allowed Websites Only", for Safari
+  (it does not filter Safe Browser, which has its own list), and Safe Browser in
+  "Always Allowed"; keep the account without admin rights.
 
 SITES, CHANNELS AND TIME
   Changes apply within 15 seconds, no restart. Add HOST=you@yossi-pc to change
@@ -236,8 +255,13 @@ build:
 	exit $$status
 	cargo build -q -p safe-browser-admin
 
+ifeq ($(UNAME),Darwin)
+run: build
+	target/bundle/safe-browser.app/Contents/MacOS/safe-browser
+else
 run: build
 	target/bundle/safe-browser
+endif
 
 test:
 	cargo test --workspace
@@ -328,6 +352,23 @@ addtime limit:
 
 # ---- lockdown: other internet apps blocked for his account ---------------------
 
+ifeq ($(UNAME),Darwin)
+lock:
+	$(SUDO) LOCKED_USERS='$(LOCKED_USERS)' $(CURDIR)/bin/mac-lock install $(CURDIR)/config/lockdown-macos.txt
+
+lock-status:
+	@$(CURDIR)/bin/mac-lock status
+
+lock-clean:
+	$(SUDO) $(CURDIR)/bin/mac-lock remove
+
+lock-edit:
+	$${EDITOR:-nano} config/lockdown-macos.txt
+	@$(MAKE) --no-print-directory lock
+
+lock-add lock-remove lock-all dns-lock dns-status dns-unlock tailscale-lock tailscale-status tailscale-unlock app-lock app-status app-unlock:
+	@echo "$@ is Linux only. On macOS: make lock, lock-status, lock-clean, lock-edit."; exit 1
+else
 # The list lives in $(LOCK_FILE) here; `make lock` copies it (with the tool) to
 # /etc/safe-browser/lockdown.yaml there and applies it.
 ifeq ($(strip $(HOST)),)
@@ -385,8 +426,61 @@ lock-edit:
 	$${EDITOR:-nano} $(LOCK_FILE)
 	@$(MAKE) --no-print-directory lock
 
+endif
+
 # ---- release package -----------------------------------------------------------
 
+ifeq ($(UNAME),Darwin)
+APP_NAME := Safe Browser.app
+
+dist:
+	# The site files are built in: never package a broken one.
+	cargo test -q -p policy --test sites
+	rm -rf target/bundle-release
+	cargo run -q -p bundle -- --release
+	cargo build -q --release -p safe-browser-admin
+	rm -rf $(DIST)
+	mkdir -p $(DIST)
+	ditto target/bundle-release/safe-browser.app "$(DIST)/$(APP_NAME)"
+	cp target/release/safe-browser-admin config/policy.json Makefile $(DIST)/
+	# A libiconv from Homebrew or Nix may be linked in: use the system's, which
+	# every account has.
+	@for f in "$(DIST)/$(APP_NAME)/Contents/MacOS/safe-browser" "$(DIST)/$(APP_NAME)"/Contents/Frameworks/*.app/Contents/MacOS/* "$(DIST)/safe-browser-admin"; do \
+		old=$$(otool -m -L "$$f" | awk '/libiconv/ {print $$1}'); \
+		[ -z "$$old" ] || install_name_tool -change "$$old" /usr/lib/libiconv.2.dylib "$$f"; \
+	done
+	codesign --force --deep --sign - "$(DIST)/$(APP_NAME)"
+	codesign --force --sign - "$(DIST)/safe-browser-admin"
+	@echo "Package ready: $(DIST)"
+
+install:
+	@test "$$(id -u)" = 0 || { echo "Run as root: sudo make install"; exit 1; }
+	@test -d "$(DIST)/$(APP_NAME)" || { echo "No package in $(DIST). Run 'make dist' first (as yourself, not root)."; exit 1; }
+	rm -rf "$(PREFIX).new"
+	ditto "$(DIST)/$(APP_NAME)" "$(PREFIX).new"
+	chown -R root:wheel "$(PREFIX).new"
+	chmod -R go-w "$(PREFIX).new"
+	chmod -R a+rX "$(PREFIX).new"
+	rm -rf "$(PREFIX)"
+	mv "$(PREFIX).new" "$(PREFIX)"
+	mkdir -p "$(BINDIR)"
+	$(INSTALL) -o root -g wheel -m 755 "$(DIST)/safe-browser-admin" "$(BINDIR)/safe-browser-admin"
+	$(INSTALL) -d -o root -g wheel -m 755 "$(ETC)"
+	@if [ -f "$(ETC)/policy.json" ]; then \
+		echo "Keeping the existing $(ETC)/policy.json"; \
+	else \
+		$(INSTALL) -o root -g wheel -m 644 "$(DIST)/policy.json" "$(ETC)/policy.json"; \
+		echo "Installed starter settings: $(ETC)/policy.json"; \
+	fi
+	@echo "Installed. Check the settings with: sudo safe-browser-admin status"
+
+uninstall:
+	@test "$$(id -u)" = 0 || { echo "Run as root: sudo make uninstall"; exit 1; }
+	rm -rf "$(PREFIX)" "$(PREFIX).new"
+	rm -f "$(BINDIR)/safe-browser-admin"
+	@if [ "$(PURGE)" = 1 ]; then rm -rf "$(ETC)"; echo "Removed $(ETC)"; \
+	else echo "Kept $(ETC) (add PURGE=1 to remove it)"; fi
+else
 # Release builds read only $(ETC)/policy.json (never config/policy.json).
 dist:
 	# The site files are built in: never package a broken one.
@@ -434,6 +528,8 @@ uninstall:
 	rm -f "$(BINDIR)/safe-browser" "$(BINDIR)/safe-browser-admin" "$(APPS)/safe-browser.desktop"
 	@if [ "$(PURGE)" = 1 ]; then rm -rf "$(ETC)"; echo "Removed $(ETC)"; \
 	else echo "Kept $(ETC) (add PURGE=1 to remove it)"; fi
+
+endif
 
 # ---- remote (Yossi's machine over SSH) -------------------------------------------
 

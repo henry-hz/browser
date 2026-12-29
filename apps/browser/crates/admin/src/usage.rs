@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// `rel` inside the child's data folder: the most recently written one under
-/// /home, or the current user's (useful when testing without sudo).
+/// /home (/Users on macOS), or the current user's (useful when testing without sudo).
 pub fn find_child_file(rel: &str) -> Option<PathBuf> {
     let rel = Path::new(".local/share/safe-browser").join(rel);
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir("/home")
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(if cfg!(target_os = "macos") { "/Users" } else { "/home" })
         .into_iter()
         .flatten()
         .flatten()

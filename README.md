@@ -15,6 +15,8 @@ make music-upload JOBS=8
 make test          # both apps
 ```
 
+Safe Browser runs on Linux and macOS. On a Mac: `make browser-dist`, `sudo make browser-install`, `make browser-lock` (details: `make browser`).
+
 Each app also works on its own: `cd apps/music && make help`.
 
 Not in git: `.env` (musicsync reads the one in this folder, see `.env.example`), and `apps/music/Library.xml` (export it from Music).

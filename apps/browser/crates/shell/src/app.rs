@@ -14,7 +14,10 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             let is_browser = process_type.is_none_or(|p| p.to_string().is_empty());
-            if let (true, Some(cl)) = (is_browser, command_line) {
+            // Not on macOS: there CEF has already added switches of its own that
+            // the sandbox needs. User switches are dropped before CEF starts
+            // (`mac::drop_arguments`).
+            if let (true, false, Some(cl)) = (is_browser, cfg!(target_os = "macos"), command_line) {
                 // Drop every user-supplied Chromium switch: things like
                 // --remote-debugging-port, --proxy-server or --disable-web-security
                 // would bypass the policy. Child processes get their switches from us.

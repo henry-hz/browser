@@ -1,0 +1,27 @@
+# What is locked for the child's account on macOS: one app or program per line.
+# Missing ones are skipped, and blocked within 5 minutes if installed later.
+# Apply with `make lock`. Apple's own apps and programs (Safari, Mail, curl, ssh)
+# are protected by macOS and cannot be listed here. Safari stays open on purpose:
+# Screen Time limits it to the allowed websites.
+
+# Other browsers
+/Applications/Google Chrome.app
+/Applications/Firefox.app
+/Applications/Chromium.app
+/Applications/Microsoft Edge.app
+/Applications/Brave Browser.app
+/Applications/Opera.app
+/Applications/Arc.app
+/Applications/Vivaldi.app
+/Applications/Tor Browser.app
+# Apps with a web browser inside
+/Applications/ChatGPT.app
+/Applications/Claude.app
+# Remote access, chat
+/Applications/AnyDesk.app
+/Applications/Discord.app
+/Applications/WhatsApp.app
+/Applications/Telegram.app
+# Downloads and torrents
+/Applications/Transmission.app
+/Applications/qBittorrent.app

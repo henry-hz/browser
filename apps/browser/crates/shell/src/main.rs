@@ -4,6 +4,8 @@
 mod app;
 mod client;
 mod history;
+#[cfg(target_os = "macos")]
+mod mac;
 mod nav;
 mod pages;
 #[cfg(debug_assertions)]
@@ -23,10 +25,18 @@ use std::sync::Mutex;
 // interposes close() and finds the real one with dlsym(RTLD_NEXT, "close"), which
 // only works if libc is loaded after libcef; otherwise CefInitialize aborts with
 // "close symbol missing". The binary crate's own link directives are emitted first.
+#[cfg(target_os = "linux")]
 #[link(name = "cef")]
 unsafe extern "C" {}
 
 fn main() -> ExitCode {
+    // macOS: CEF is a framework inside the .app, loaded at run time (and the
+    // helper processes are sandboxed before that). Both live until exit.
+    #[cfg(target_os = "macos")]
+    mac::drop_arguments();
+    #[cfg(target_os = "macos")]
+    let _cef = mac::load_cef();
+
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
     let args = args::Args::new();
@@ -36,6 +46,13 @@ fn main() -> ExitCode {
     };
     let is_browser = cmd_line.has_switch(Some(&CefString::from("type"))) != 1;
 
+    // A helper keeps its arguments, so it must never go on as the browser.
+    #[cfg(target_os = "macos")]
+    if is_browser && mac::is_helper() {
+        eprintln!("this is a helper of Safe Browser; open Safe Browser itself");
+        return ExitCode::FAILURE;
+    }
+
     let mut app = app::SafeApp::new();
 
     // Helper processes (renderer, GPU, …) run here and exit.
@@ -43,6 +60,10 @@ fn main() -> ExitCode {
     if !is_browser {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
+
+    // Must exist before CEF touches the shared application object.
+    #[cfg(target_os = "macos")]
+    mac::init_application();
 
     let active = state::load_policy();
     if let Some(e) = &active.error {
@@ -83,6 +104,8 @@ fn main() -> ExitCode {
         eprintln!("CEF failed to initialize (exit code {})", get_exit_code());
         return ExitCode::FAILURE;
     }
+    #[cfg(target_os = "macos")]
+    mac::install_menu();
     run_message_loop();
     shutdown();
     ExitCode::SUCCESS
