@@ -152,6 +152,10 @@ fn page_tweaks_follow_the_settings() {
     assert!(t.hide.contains(&"ytd-mini-guide-entry-renderer[aria-label=\"Shorts\"]".to_string()), "but not the Shorts feed");
     let own = p.page_tweaks("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true).unwrap();
     assert!(!own.hide.contains(&"#comments".to_string()), "comments on the child's own channel");
+    // Comments on: shown on every channel, not only the child's own.
+    let on = Policy::from_json(r#"{"youtube": {"allowed_channels": ["@good"], "managed_channels": ["@mine"], "allow_comments": true}}"#).unwrap();
+    let hidden = on.page_tweaks("https://www.youtube.com/watch?v=dQw4w9WgXcQ", false).unwrap().hide;
+    assert!(!hidden.iter().any(|h| h.contains("comment")), "comments on an approved channel");
     // Shorts off: hidden, except on the child's own channel, where only other
     // channels' suggestions (recommendations, the Shorts feed) stay hidden.
     let off = Policy::from_json(r#"{"youtube": {"allowed_channels": ["@good"], "managed_channels": ["@mine"]}}"#).unwrap();

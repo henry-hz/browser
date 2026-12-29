@@ -44,7 +44,7 @@
     ],
     "allow_search": false,
     "allow_shorts": true,
-    "allow_comments": false,
+    "allow_comments": true,
     "allow_recommendations": false,
     "channel_labels": {
       "UCOXGgldOF5036TIdAhisLKg": "@yossimtbbike",
@@ -56,5 +56,5 @@
   "downloads": false,
   "devtools": false,
   "extensions": false,
-  "daily_limit_minutes": 120
+  "daily_limit_minutes": 240
 }
